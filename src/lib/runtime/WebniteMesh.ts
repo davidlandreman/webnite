@@ -26,6 +26,19 @@ export class WebniteMesh extends THREE.Object3D {
    */
   public importance = 1.0;
 
+  /**
+   * Per-instance linear RGB color tint (default white = untinted).
+   * Applied in the vertex-pulling shader when `materialOptions.useInstanceColor` is true,
+   * allowing many differently colored instances to share 1 GPU indirect draw call.
+   */
+  public readonly color = new THREE.Color(0xffffff);
+
+  /**
+   * General-purpose per-instance float passed to custom TSL material hooks (`vInstanceParam`),
+   * e.g. for dynamic per-instance emissive intensity, wear, wetness, or highlight state.
+   */
+  public customParam = 0.0;
+
   /** Flag marking this object as a Webnite virtualized mesh. */
   public readonly isWebniteMesh = true;
 

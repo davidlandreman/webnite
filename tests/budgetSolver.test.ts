@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
+import { MeshPhysicalNodeMaterial } from 'three/webgpu';
 import { buildClusterDAGFromGeometry } from '../src/lib/preprocess/index.js';
 import {
   WebniteBudgetController,
@@ -7,6 +8,10 @@ import {
   errorToBin,
   solveBudgetHistogramCPU,
 } from '../src/lib/runtime/WebniteBudgetController.js';
+import { WebniteGeometry } from '../src/lib/runtime/WebniteGeometry.js';
+import { INSTANCE_VEC4_STRIDE } from '../src/lib/runtime/WebniteMaterial.js';
+import { WebniteMesh } from '../src/lib/runtime/WebniteMesh.js';
+import { WebniteSystem } from '../src/lib/runtime/WebniteRendererExtension.js';
 import { BUDGET_HISTOGRAM_BINS, ROOT_PARENT_ERROR } from '../src/lib/types.js';
 
 describe('Webnite Exact GPU-Matched Budget Histogram Solver', () => {
@@ -120,5 +125,56 @@ describe('Webnite Exact GPU-Matched Budget Histogram Solver', () => {
     // Simulate fast frames (8ms = 120 FPS) -> budget should expand back up
     for (let i = 0; i < 40; i++) ctrl.recordFrameTime(8.0);
     expect(ctrl.effectiveTriangleBudget).toBeGreaterThan(tightened * 1.2);
+  });
+
+  it('supports per-instance color/customParam, physical clearcoat, customizeMaterial hook, shadows, and setEnabled', async () => {
+    const dag = await buildClusterDAGFromGeometry(new THREE.BoxGeometry(1, 1, 1, 4, 4, 4));
+    const geo = new WebniteGeometry(dag);
+    const scene = new THREE.Scene();
+    const system = new WebniteSystem(scene);
+
+    let hookCalled = false;
+    let hookSawPhysical = false;
+    const mesh = new WebniteMesh(
+      geo,
+      {
+        useInstanceColor: true,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.05,
+        castShadow: true,
+        receiveShadow: true,
+        customizeMaterial(mat, ctx) {
+          hookCalled = true;
+          hookSawPhysical = mat instanceof MeshPhysicalNodeMaterial;
+          expect(ctx.vInstanceColor).toBeDefined();
+          expect(ctx.vInstanceParam).toBeDefined();
+          expect(ctx.vWorldPosition).toBeDefined();
+        },
+      },
+      'test-physical-box'
+    );
+    mesh.color.set('#355c82');
+    mesh.customParam = 0.75;
+
+    expect(INSTANCE_VEC4_STRIDE).toBe(6);
+    system.add(mesh);
+    expect(hookCalled).toBe(true);
+    expect(hookSawPhysical).toBe(true);
+
+    const proxy = scene.children.find((c) => c.name === 'WebniteBatch[test-physical-box]') as THREE.Mesh;
+    expect(proxy).toBeDefined();
+    expect(proxy.castShadow).toBe(true);
+    expect(proxy.receiveShadow).toBe(true);
+    expect(proxy.visible).toBe(true);
+
+    system.setEnabled(false);
+    expect(system.isEnabled()).toBe(false);
+    expect(proxy.visible).toBe(false);
+
+    system.setEnabled(true);
+    expect(system.isEnabled()).toBe(true);
+    expect(proxy.visible).toBe(true);
+
+    system.dispose();
   });
 });

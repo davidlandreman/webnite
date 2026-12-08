@@ -24,7 +24,7 @@ interface AssetBatch {
   materialOptions: WebniteMaterialOptions;
   instances: WebniteMesh[];
   capacity: number;
-  /** Interleaved per instance: 5 vec4s = 20 floats (16 matrix elements + 4 params). */
+  /** Interleaved per instance: 6 vec4s = 24 floats (16 matrix elements + 4 params + 4 color/custom). */
   instanceDataArray: Float32Array;
   instanceBuffer: StorageBufferAttribute;
   kernels: AssetBatchComputeKernels;
@@ -67,6 +67,7 @@ export class WebniteSystem {
   private readonly _batches = new Map<string, AssetBatch>();
   private readonly _meshToBatchKey = new Map<WebniteMesh, string>();
   private _vizMode: VisualizationMode;
+  private _enabled = true;
 
   private readonly _frustum = new THREE.Frustum();
   private readonly _projScreenMatrix = new THREE.Matrix4();
@@ -212,6 +213,27 @@ export class WebniteSystem {
     return this._vizMode;
   }
 
+  /**
+   * Enable or disable all Webnite compute passes and proxy meshes as a unit
+   * (e.g. toggling between virtualized Realism geometry and a simplified stylized mode).
+   */
+  public setEnabled(enabled: boolean): void {
+    if (this._enabled === enabled) return;
+    this._enabled = enabled;
+    for (const batch of this._batches.values()) {
+      batch.proxyMesh.visible = enabled;
+    }
+    if (!enabled) {
+      this._stats.renderedClusters = 0;
+      this._stats.renderedTriangles = 0;
+      this._stats.drawCalls = 0;
+    }
+  }
+
+  public isEnabled(): boolean {
+    return this._enabled;
+  }
+
   /** Latest GPU-verified telemetry snapshot. */
   public getStats(): Readonly<WebniteStats> {
     return this._stats;
@@ -223,7 +245,7 @@ export class WebniteSystem {
    * `renderer.render(scene, camera)`.
    */
   public update(renderer: WebGPURenderer, camera: THREE.PerspectiveCamera): void {
-    if (this._batches.size === 0) return;
+    if (!this._enabled || this._batches.size === 0) return;
 
     // 1. Update camera frustum planes & projection scale (unless frozen for debug inspection)
     camera.updateMatrixWorld();
@@ -271,7 +293,7 @@ export class WebniteSystem {
     for (const batch of this._batches.values()) {
       const count = batch.instances.length;
       const dataArr = batch.instanceDataArray;
-      const floatStride = INSTANCE_VEC4_STRIDE * 4; // 20 floats per instance
+      const floatStride = INSTANCE_VEC4_STRIDE * 4; // 24 floats per instance
 
       for (let i = 0; i < count; i++) {
         const inst = batch.instances[i];
@@ -293,6 +315,10 @@ export class WebniteSystem {
         dataArr[base + 17] = Math.max(0.01, inst.importance);
         dataArr[base + 18] = isVis;
         dataArr[base + 19] = i;
+        dataArr[base + 20] = inst.color.r;
+        dataArr[base + 21] = inst.color.g;
+        dataArr[base + 22] = inst.color.b;
+        dataArr[base + 23] = inst.customParam;
 
         if (inst.visible) {
           totalVirtualizedTris += batch.geometry.lod0TriangleCount;
@@ -408,6 +434,9 @@ export class WebniteSystem {
 
     const proxyMesh = new THREE.Mesh(proxyGeometry, materialHandle.material);
     proxyMesh.name = `WebniteBatch[${key}]`;
+    proxyMesh.visible = this._enabled;
+    proxyMesh.castShadow = Boolean(materialOptions.castShadow);
+    proxyMesh.receiveShadow = Boolean(materialOptions.receiveShadow);
     proxyMesh.frustumCulled = false; // GPU compute handles exact per-cluster frustum culling
     proxyMesh.matrixAutoUpdate = false;
     proxyMesh.matrix.identity();

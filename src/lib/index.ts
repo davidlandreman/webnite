@@ -12,6 +12,7 @@ export {
   VIZ_MODE_TO_INT,
 } from './runtime/WebniteMaterial.js';
 export type {
+  WebniteMaterialContext,
   WebniteMaterialHandle,
   WebniteMaterialOptions,
 } from './runtime/WebniteMaterial.js';

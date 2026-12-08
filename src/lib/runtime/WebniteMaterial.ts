@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { MeshStandardNodeMaterial } from 'three/webgpu';
+import { MeshPhysicalNodeMaterial, MeshStandardNodeMaterial } from 'three/webgpu';
 import type { StorageBufferAttribute } from 'three/webgpu';
 import {
   Fn,
@@ -32,8 +32,24 @@ import type { VisualizationMode } from '../types.js';
 import { VERTEX_VEC4_STRIDE } from './WebniteGeometry.js';
 import type { WebniteGeometry } from './WebniteGeometry.js';
 
-/** Interleaved vec4 stride per instance in `instanceBuffer` (4 matrix cols + 1 params vec4). */
-export const INSTANCE_VEC4_STRIDE = 5;
+/**
+ * Interleaved vec4 stride per instance in `instanceBuffer`:
+ *   [0..3] = 4x4 model matrix columns
+ *   [4]    = vec4(maxScale, importance, isVisible, instanceIndex)
+ *   [5]    = vec4(color.r, color.g, color.b, customParam)
+ */
+export const INSTANCE_VEC4_STRIDE = 6;
+
+export interface WebniteMaterialContext {
+  readonly vUv: any;
+  readonly vWorldPosition: any;
+  readonly vWorldNormal: any;
+  readonly vWorldTangent: any;
+  readonly vClusterMeta: any;
+  readonly vInstanceColor: any;
+  readonly vInstanceParam: any;
+  readonly vizModeUniform: ReturnType<typeof uniform>;
+}
 
 export interface WebniteMaterialOptions {
   /** Base color / albedo texture (sRGB). */
@@ -50,6 +66,8 @@ export interface WebniteMaterialOptions {
   aoMap?: THREE.Texture | null;
   /** Base tint color (default 0xffffff). */
   color?: THREE.ColorRepresentation;
+  /** Multiply base albedo/tint by each WebniteMesh's per-instance `color` (default false). */
+  useInstanceColor?: boolean;
   /** Roughness multiplier (default 1.0 when map is present, else 0.75). */
   roughness?: number;
   /** Metalness multiplier (default 0.0). */
@@ -58,6 +76,33 @@ export interface WebniteMaterialOptions {
   envMapIntensity?: number;
   /** Double-sided rendering (default false). */
   doubleSided?: boolean;
+  /** Use MeshPhysicalNodeMaterial (auto-enabled when clearcoat / ior / reflectivity is set). */
+  physical?: boolean;
+  /** Clearcoat layer intensity [0..1] (physical material). */
+  clearcoat?: number;
+  /** Clearcoat roughness [0..1] (physical material). */
+  clearcoatRoughness?: number;
+  /** Index of refraction (physical material). */
+  ior?: number;
+  /** Non-metal specular reflectivity [0..1] (physical material). */
+  reflectivity?: number;
+  /** Optional static emissive tint color. */
+  emissive?: THREE.ColorRepresentation;
+  /** Optional static emissive intensity multiplier. */
+  emissiveIntensity?: number;
+  /** Whether the batched indirect draw proxy mesh casts shadows (default false). */
+  castShadow?: boolean;
+  /** Whether the batched indirect draw proxy mesh receives shadows (default false). */
+  receiveShadow?: boolean;
+  /**
+   * Optional general-purpose TSL extension hook invoked after Webnite installs its vertex-pulling
+   * position/normal/color/PBR nodes, letting callers layer custom TSL nodes (e.g. dynamic emissive,
+   * weathering, wetness, or per-instance customParam shading).
+   */
+  customizeMaterial?: (
+    material: MeshStandardNodeMaterial | MeshPhysicalNodeMaterial,
+    ctx: WebniteMaterialContext
+  ) => void;
 }
 
 export const VIZ_MODE_TO_INT: Record<VisualizationMode, number> = {
@@ -70,14 +115,15 @@ export const VIZ_MODE_TO_INT: Record<VisualizationMode, number> = {
 };
 
 export interface WebniteMaterialHandle {
-  material: MeshStandardNodeMaterial;
+  material: MeshStandardNodeMaterial | MeshPhysicalNodeMaterial;
   vizModeUniform: ReturnType<typeof uniform>;
   setVisualizationMode: (mode: VisualizationMode) => void;
 }
 
 /**
- * Create a Three.js WebGPU MeshStandardNodeMaterial powered by TSL vertex pulling
- * directly from Webnite's interleaved GPU storage buffers (only 5 storage bindings!).
+ * Create a Three.js WebGPU MeshStandardNodeMaterial (or MeshPhysicalNodeMaterial)
+ * powered by TSL vertex pulling directly from Webnite's interleaved GPU storage buffers
+ * (only 5 storage bindings!).
  */
 export function createWebniteMaterial(
   geometry: WebniteGeometry,
@@ -87,9 +133,33 @@ export function createWebniteMaterial(
   maxInstances: number,
   options: WebniteMaterialOptions = {}
 ): WebniteMaterialHandle {
-  const material = new MeshStandardNodeMaterial();
+  const usePhysical =
+    options.physical === true ||
+    options.clearcoat !== undefined ||
+    options.clearcoatRoughness !== undefined ||
+    options.ior !== undefined ||
+    options.reflectivity !== undefined;
+
+  const material: MeshStandardNodeMaterial | MeshPhysicalNodeMaterial = usePhysical
+    ? new MeshPhysicalNodeMaterial()
+    : new MeshStandardNodeMaterial();
   material.side = options.doubleSided ? THREE.DoubleSide : THREE.FrontSide;
   material.envMapIntensity = options.envMapIntensity ?? 1.0;
+
+  if (usePhysical && material instanceof MeshPhysicalNodeMaterial) {
+    if (options.clearcoat !== undefined) material.clearcoat = options.clearcoat;
+    if (options.clearcoatRoughness !== undefined) {
+      material.clearcoatRoughness = options.clearcoatRoughness;
+    }
+    if (options.ior !== undefined) material.ior = options.ior;
+    if (options.reflectivity !== undefined) material.reflectivity = options.reflectivity;
+  }
+  if (options.emissive !== undefined) {
+    material.emissive = new THREE.Color(options.emissive);
+  }
+  if (options.emissiveIntensity !== undefined) {
+    material.emissiveIntensity = options.emissiveIntensity;
+  }
 
   const vizModeUniform = uniform(0);
 
@@ -216,13 +286,23 @@ export function createWebniteMaterial(
     );
   });
 
-  material.positionNode = pulledWorldPosition();
+  const pulledInstanceColorParam = Fn(() => {
+    const info = buildVertexLookup();
+    return instancePoolNode.element(info.mBase.add(uint(5)));
+  });
+
+  const worldPosNode = pulledWorldPosition();
+  material.positionNode = worldPosNode;
 
   const vUv = varying(pulledUv(), 'vWebniteUv');
+  const vWorldPosition = varying(worldPosNode, 'vWebniteWorldPos');
   const vWorldNormal = varying(pulledWorldNormal(), 'vWebniteWorldNormal');
   const vWorldTangent = varying(pulledWorldTangent(), 'vWebniteWorldTangent');
   const vClusterMeta = varying(pulledClusterMeta(), 'vWebniteClusterMeta');
   const vBary = varying(pulledBarycentric(), 'vWebniteBary');
+  const vInstColorParam = varying(pulledInstanceColorParam(), 'vWebniteInstColorParam');
+  const vInstanceColor = vInstColorParam.xyz;
+  const vInstanceParam = vInstColorParam.w;
 
   // --- Fragment Normal (TBN Tangent-Space Normal Mapping -> View Space) ---
   const rawNormalScale = options.normalScale ?? 1.0;
@@ -306,10 +386,12 @@ export function createWebniteMaterial(
   // --- Fragment Albedo + Visualization Switch ---
   const tintObj = new THREE.Color(options.color ?? 0xffffff);
   const baseTint = vec3(tintObj.r, tintObj.g, tintObj.b);
+  const useInstanceColor = options.useInstanceColor === true;
   material.colorNode = Fn(() => {
+    const effectiveTint = useInstanceColor ? baseTint.mul(vInstanceColor) : baseTint;
     const pbrColor = options.map
-      ? texture(options.map, vUv).rgb.mul(baseTint)
-      : baseTint;
+      ? texture(options.map, vUv).rgb.mul(effectiveTint)
+      : effectiveTint;
 
     const outCol = pbrColor.toVar();
     const mode = vizModeUniform;
@@ -379,6 +461,19 @@ export function createWebniteMaterial(
       float(baseMetalness),
       float(0.0)
     );
+  }
+
+  if (options.customizeMaterial) {
+    options.customizeMaterial(material, {
+      vUv,
+      vWorldPosition,
+      vWorldNormal,
+      vWorldTangent,
+      vClusterMeta,
+      vInstanceColor,
+      vInstanceParam,
+      vizModeUniform,
+    });
   }
 
   return {

@@ -16,15 +16,18 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "build:lib": "vite build --config vite.lib.config.ts",
+    "build:lib": "vite build --config vite.lib.config.ts && tsc -p tsconfig.lib.json",
+    "prepare": "npm run build:lib",
     "test": "vitest run",
     "test:watch": "vitest",
     "bake": "tsx scripts/bake-assets.ts",
     "verify:browser": "tsx scripts/verify-browser.ts"
   },
+  "peerDependencies": {
+    "three": ">=0.180.0"
+  },
   "dependencies": {
-    "meshoptimizer": "^1.0.0",
-    "three": "latest"
+    "meshoptimizer": "^1.0.0"
   },
   "devDependencies": {
     "@gltf-transform/core": "^4.0.0",
@@ -33,8 +36,9 @@
     "@types/three": "latest",
     "playwright-core": "^1.52.0",
     "sharp": "^0.34.0",
+    "three": "latest",
     "tsx": "^4.19.0",
-    "typescript": "^5.8.0",
+    "typescript": "^5.8.2",
     "vite": "^6.2.0",
     "vitest": "^3.1.0"
   }
