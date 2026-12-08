@@ -24,4 +24,7 @@ export {
 } from './runtime/WebniteBudgetController.js';
 export type { BudgetControllerConfig } from './runtime/WebniteBudgetController.js';
 export { WebniteSystem } from './runtime/WebniteRendererExtension.js';
-export type { WebniteSystemOptions } from './runtime/WebniteRendererExtension.js';
+export type {
+  WebnitePrewarmProgress,
+  WebniteSystemOptions,
+} from './runtime/WebniteRendererExtension.js';

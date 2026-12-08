@@ -24,6 +24,7 @@ interface AssetBatch {
   materialOptions: WebniteMaterialOptions;
   instances: WebniteMesh[];
   capacity: number;
+  preRegistered: boolean;
   /** Interleaved per instance: 6 vec4s = 24 floats (16 matrix elements + 4 params + 4 color/custom). */
   instanceDataArray: Float32Array;
   instanceBuffer: StorageBufferAttribute;
@@ -31,6 +32,12 @@ interface AssetBatch {
   materialHandle: WebniteMaterialHandle;
   proxyGeometry: THREE.BufferGeometry;
   proxyMesh: THREE.Mesh;
+}
+
+export interface WebnitePrewarmProgress {
+  readonly stage: 'compute' | 'render';
+  readonly completed: number;
+  readonly total: number;
 }
 
 export interface WebniteSystemOptions {
@@ -44,6 +51,8 @@ export interface WebniteSystemOptions {
   visualizationMode?: VisualizationMode;
   /** How often (in frames) to schedule non-blocking GPU stats readback (default 8). */
   statsReadbackInterval?: number;
+  /** Default instance capacity allocated per new asset batch (default 16). */
+  initialBatchCapacity?: number;
 }
 
 /**
@@ -66,6 +75,7 @@ export class WebniteSystem {
   private readonly _globalState: WebniteGlobalComputeState;
   private readonly _batches = new Map<string, AssetBatch>();
   private readonly _meshToBatchKey = new Map<WebniteMesh, string>();
+  private readonly _initialBatchCapacity: number;
   private _vizMode: VisualizationMode;
   private _enabled = true;
 
@@ -90,6 +100,7 @@ export class WebniteSystem {
     this.backfaceCulling = options.backfaceCulling ?? true;
     this._vizMode = options.visualizationMode ?? 'pbr';
     this.statsReadbackInterval = options.statsReadbackInterval ?? 8;
+    this._initialBatchCapacity = Math.max(1, options.initialBatchCapacity ?? 16);
 
     this._globalState = new WebniteGlobalComputeState();
     this._stats = {
@@ -106,6 +117,102 @@ export class WebniteSystem {
     };
   }
 
+  /**
+   * Pre-register an asset batch with a fixed initial instance capacity before any instances
+   * are added. Combined with `prewarm()`, this lets WebGPU compile all compute, PBR, and shadow
+   * pipelines asynchronously during startup so dynamically spawning instances mid-session
+   * incurs zero GPU pipeline compilation hitches.
+   */
+  public registerBatch(
+    batchKey: string,
+    geometry: WebniteGeometry,
+    materialOptions: WebniteMaterialOptions = {},
+    capacity = this._initialBatchCapacity
+  ): this {
+    const targetCap = Math.max(1, capacity);
+    const existing = this._batches.get(batchKey);
+    if (!existing) {
+      const batch = this._createBatch(batchKey, geometry, materialOptions, [], targetCap, true);
+      this._batches.set(batchKey, batch);
+    } else {
+      existing.preRegistered = true;
+      if (targetCap > existing.capacity) {
+        const nextInstances = [...existing.instances];
+        this._destroyBatch(existing);
+        const grown = this._createBatch(
+          batchKey,
+          existing.geometry,
+          existing.materialOptions,
+          nextInstances,
+          targetCap,
+          true
+        );
+        this._batches.set(batchKey, grown);
+      }
+    }
+    return this;
+  }
+
+  /**
+   * Asynchronously precompile all registered Webnite compute, PBR render, and shadow pipelines
+   * off the main thread using `WebGPURenderer.compileComputeAsync` and `compileAsync`.
+   * Ideal to await during an application loading screen for hitch-free runtime performance.
+   */
+  public async prewarm(
+    renderer: WebGPURenderer,
+    camera: THREE.PerspectiveCamera,
+    onProgress?: (progress: WebnitePrewarmProgress) => void
+  ): Promise<void> {
+    const computeNodes: any[] = [
+      this._globalState.resetGlobalCompute,
+      this._globalState.solveBudgetCompute,
+    ];
+    for (const batch of this._batches.values()) {
+      computeNodes.push(
+        batch.kernels.resetBatchCompute,
+        batch.kernels.histogramPassCompute,
+        batch.kernels.selectPassCompute
+      );
+    }
+
+    const totalCompute = computeNodes.length;
+    onProgress?.({ stage: 'compute', completed: 0, total: totalCompute });
+
+    const anyRenderer = renderer as any;
+    if (typeof anyRenderer.compileComputeAsync === 'function' && totalCompute > 0) {
+      // Compile in chunks so the UI/loading screen stays responsive between GPU async batches
+      const chunkSize = 24;
+      for (let i = 0; i < totalCompute; i += chunkSize) {
+        const chunk = computeNodes.slice(i, i + chunkSize);
+        await anyRenderer.compileComputeAsync(chunk);
+        onProgress?.({
+          stage: 'compute',
+          completed: Math.min(totalCompute, i + chunk.length),
+          total: totalCompute,
+        });
+      }
+    }
+
+    // Temporarily reveal all registered batch proxy meshes so compileAsync precompiles
+    // every batch's PBR + shadow render pipeline asynchronously (even for 0-instance batches).
+    const totalRender = this._batches.size;
+    onProgress?.({ stage: 'render', completed: 0, total: totalRender });
+    for (const batch of this._batches.values()) {
+      batch.proxyMesh.visible = true;
+    }
+
+    try {
+      if (typeof anyRenderer.compileAsync === 'function') {
+        await anyRenderer.compileAsync(this.scene, camera);
+      }
+    } finally {
+      for (const batch of this._batches.values()) {
+        batch.proxyMesh.visible = this._enabled && batch.instances.length > 0;
+      }
+    }
+    onProgress?.({ stage: 'render', completed: totalRender, total: totalRender });
+  }
+
   /** Add a WebniteMesh instance to the scene and virtualized GPU pipeline. */
   public add(mesh: WebniteMesh): this {
     if (this._meshToBatchKey.has(mesh)) return this;
@@ -115,21 +222,31 @@ export class WebniteSystem {
     const existing = this._batches.get(key);
 
     if (!existing) {
-      const batch = this._createBatch(key, mesh.geometry, mesh.materialOptions, [mesh], 16);
+      const batch = this._createBatch(
+        key,
+        mesh.geometry,
+        mesh.materialOptions,
+        [mesh],
+        this._initialBatchCapacity,
+        false
+      );
       this._batches.set(key, batch);
     } else if (existing.instances.length < existing.capacity) {
       existing.instances.push(mesh);
+      existing.proxyMesh.visible = this._enabled;
     } else {
       // Grow batch capacity cleanly (powers of 2)
       const nextInstances = [...existing.instances, mesh];
       const newCap = Math.max(existing.capacity * 2, nextInstances.length);
+      const preReg = existing.preRegistered;
       this._destroyBatch(existing);
       const grown = this._createBatch(
         key,
         existing.geometry,
         existing.materialOptions,
         nextInstances,
-        newCap
+        newCap,
+        preReg
       );
       this._batches.set(key, grown);
     }
@@ -155,22 +272,35 @@ export class WebniteSystem {
     for (const [key, list] of grouped) {
       const existing = this._batches.get(key);
       if (!existing) {
-        const cap = Math.max(16, 1 << Math.ceil(Math.log2(list.length)));
-        const batch = this._createBatch(key, list[0].geometry, list[0].materialOptions, list, cap);
+        const cap = Math.max(
+          this._initialBatchCapacity,
+          1 << Math.ceil(Math.log2(Math.max(1, list.length)))
+        );
+        const batch = this._createBatch(
+          key,
+          list[0].geometry,
+          list[0].materialOptions,
+          list,
+          cap,
+          false
+        );
         this._batches.set(key, batch);
       } else {
         const combined = [...existing.instances, ...list];
         if (combined.length <= existing.capacity) {
           existing.instances = combined;
+          existing.proxyMesh.visible = this._enabled && combined.length > 0;
         } else {
           const cap = Math.max(existing.capacity * 2, 1 << Math.ceil(Math.log2(combined.length)));
+          const preReg = existing.preRegistered;
           this._destroyBatch(existing);
           const grown = this._createBatch(
             key,
             existing.geometry,
             existing.materialOptions,
             combined,
-            cap
+            cap,
+            preReg
           );
           this._batches.set(key, grown);
         }
@@ -194,8 +324,12 @@ export class WebniteSystem {
     if (batch) {
       batch.instances = batch.instances.filter((m) => m !== mesh);
       if (batch.instances.length === 0) {
-        this._destroyBatch(batch);
-        this._batches.delete(key);
+        if (batch.preRegistered) {
+          batch.proxyMesh.visible = false;
+        } else {
+          this._destroyBatch(batch);
+          this._batches.delete(key);
+        }
       }
     }
     return this;
@@ -221,7 +355,7 @@ export class WebniteSystem {
     if (this._enabled === enabled) return;
     this._enabled = enabled;
     for (const batch of this._batches.values()) {
-      batch.proxyMesh.visible = enabled;
+      batch.proxyMesh.visible = enabled && batch.instances.length > 0;
     }
     if (!enabled) {
       this._stats.renderedClusters = 0;
@@ -290,10 +424,18 @@ export class WebniteSystem {
     const histPasses: any[] = [];
     const selectPasses: any[] = [];
 
+    let activeDrawCalls = 0;
+
     for (const batch of this._batches.values()) {
       const count = batch.instances.length;
+      if (count === 0) {
+        batch.proxyMesh.visible = false;
+        continue;
+      }
+
       const dataArr = batch.instanceDataArray;
       const floatStride = INSTANCE_VEC4_STRIDE * 4; // 24 floats per instance
+      let visibleInBatch = 0;
 
       for (let i = 0; i < count; i++) {
         const inst = batch.instances[i];
@@ -321,11 +463,19 @@ export class WebniteSystem {
         dataArr[base + 23] = inst.customParam;
 
         if (inst.visible) {
+          visibleInBatch++;
           totalVirtualizedTris += batch.geometry.lod0TriangleCount;
           totalInstanceClusters += batch.geometry.clusterCount;
         }
       }
 
+      if (visibleInBatch === 0) {
+        batch.proxyMesh.visible = false;
+        continue;
+      }
+
+      batch.proxyMesh.visible = true;
+      activeDrawCalls++;
       batch.instanceBuffer.needsUpdate = true;
       batch.kernels.uActiveWorkItems.value = count * batch.geometry.clusterCount;
 
@@ -337,7 +487,13 @@ export class WebniteSystem {
     this._stats.virtualizedTriangles = totalVirtualizedTris;
     this._stats.totalInstanceClusters = totalInstanceClusters;
     this._stats.targetTriangleBudget = effectiveBudget;
-    this._stats.drawCalls = this._batches.size;
+    this._stats.drawCalls = activeDrawCalls;
+
+    if (activeDrawCalls === 0) {
+      this._stats.renderedClusters = 0;
+      this._stats.renderedTriangles = 0;
+      return;
+    }
 
     // 4. Encode all 3 compute phases synchronously into the GPU command stream!
     renderer.compute([
@@ -405,7 +561,8 @@ export class WebniteSystem {
     geometry: WebniteGeometry,
     materialOptions: WebniteMaterialOptions,
     instances: WebniteMesh[],
-    capacity: number
+    capacity: number,
+    preRegistered: boolean
   ): AssetBatch {
     const instanceDataArray = new Float32Array(capacity * INSTANCE_VEC4_STRIDE * 4);
     const instanceBuffer = new StorageBufferAttribute(instanceDataArray, 4);
@@ -434,7 +591,7 @@ export class WebniteSystem {
 
     const proxyMesh = new THREE.Mesh(proxyGeometry, materialHandle.material);
     proxyMesh.name = `WebniteBatch[${key}]`;
-    proxyMesh.visible = this._enabled;
+    proxyMesh.visible = this._enabled && instances.length > 0;
     proxyMesh.castShadow = Boolean(materialOptions.castShadow);
     proxyMesh.receiveShadow = Boolean(materialOptions.receiveShadow);
     proxyMesh.frustumCulled = false; // GPU compute handles exact per-cluster frustum culling
@@ -450,6 +607,7 @@ export class WebniteSystem {
       materialOptions,
       instances,
       capacity,
+      preRegistered,
       instanceDataArray,
       instanceBuffer,
       kernels,

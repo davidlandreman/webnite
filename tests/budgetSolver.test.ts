@@ -175,6 +175,37 @@ describe('Webnite Exact GPU-Matched Budget Histogram Solver', () => {
     expect(system.isEnabled()).toBe(true);
     expect(proxy.visible).toBe(true);
 
+    // Pre-registering a batch keeps it hidden until instances arrive and prewarms cleanly
+    system.registerBatch('prewarmed-box', geo, { color: '#ffaa44' }, 64);
+    const preProxy = scene.children.find((c) => c.name === 'WebniteBatch[prewarmed-box]') as THREE.Mesh;
+    expect(preProxy).toBeDefined();
+    expect(preProxy.visible).toBe(false);
+
+    const compiledCompute: unknown[] = [];
+    let compiledRender = false;
+    const mockRenderer = {
+      async compileComputeAsync(nodes: unknown[]) {
+        compiledCompute.push(...nodes);
+      },
+      async compileAsync() {
+        compiledRender = true;
+        // During prewarm render compile, even 0-instance pre-registered batches must be visible!
+        expect(preProxy.visible).toBe(true);
+      },
+    };
+    const progressStages: string[] = [];
+    await system.prewarm(
+      mockRenderer as any,
+      new THREE.PerspectiveCamera(),
+      (p) => progressStages.push(p.stage)
+    );
+    expect(compiledCompute.length).toBeGreaterThanOrEqual(8); // 2 global + 2 batches * 3 compute passes
+    expect(compiledRender).toBe(true);
+    expect(progressStages).toContain('compute');
+    expect(progressStages).toContain('render');
+    // After prewarm, 0-instance pre-registered batch returns to hidden cleanly
+    expect(preProxy.visible).toBe(false);
+
     system.dispose();
   });
 });
