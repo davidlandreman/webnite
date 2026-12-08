@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { StorageBufferAttribute } from 'three/webgpu';
 import type { WebGPURenderer } from 'three/webgpu';
 import { MAX_CLUSTER_TRIANGLES } from '../types.js';
-import type { VisualizationMode, WebniteStats } from '../types.js';
+import type { BoundingSphere, VisualizationMode, WebniteStats } from '../types.js';
 import {
   WebniteBudgetController,
   errorToBin,
@@ -15,7 +15,11 @@ import {
 import type { AssetBatchComputeKernels } from './WebniteComputePipeline.js';
 import type { WebniteAssembly, WebniteAssemblyBlueprint } from './WebniteAssembly.js';
 import type { WebniteGeometry } from './WebniteGeometry.js';
-import { INSTANCE_VEC4_STRIDE, createWebniteMaterial } from './WebniteMaterial.js';
+import {
+  INSTANCE_VEC4_STRIDE,
+  PREV_INSTANCE_VEC4_STRIDE,
+  createWebniteMaterial,
+} from './WebniteMaterial.js';
 import type { WebniteMaterialHandle, WebniteMaterialOptions } from './WebniteMaterial.js';
 import type { WebniteMesh } from './WebniteMesh.js';
 
@@ -29,10 +33,36 @@ interface AssetBatch {
   /** Interleaved per instance: 6 vec4s = 24 floats (16 matrix elements + 4 params + 4 color/custom). */
   instanceDataArray: Float32Array;
   instanceBuffer: StorageBufferAttribute;
+  /** Optional previous-frame 4x4 matrices (4 vec4s = 16 floats/instance) for MRT velocity output. */
+  prevInstanceDataArray: Float32Array | null;
+  prevInstanceBuffer: StorageBufferAttribute | null;
   kernels: AssetBatchComputeKernels;
   materialHandle: WebniteMaterialHandle;
   proxyGeometry: THREE.BufferGeometry;
   proxyMesh: THREE.Mesh;
+}
+
+/** Snapshot of a single Webnite instance exposed to external GI / occlusion / physics systems. */
+export interface WebniteCoarseProxyInstance {
+  readonly mesh: WebniteMesh;
+  readonly matrixWorld: THREE.Matrix4;
+  readonly color: THREE.Color;
+  readonly visible: boolean;
+  readonly customParam: number;
+}
+
+/** Coarse world-space proxy snapshot of an active Webnite asset batch (e.g. for WebLumen GI). */
+export interface WebniteCoarseProxyBatch {
+  readonly batchKey: string;
+  readonly geometry: WebniteGeometry;
+  readonly localBounds: BoundingSphere;
+  readonly coarseClusterBounds: readonly BoundingSphere[];
+  readonly albedoTint: THREE.Color;
+  readonly emissiveColor: THREE.Color;
+  readonly emissiveIntensity: number;
+  readonly useInstanceColor: boolean;
+  readonly castShadow: boolean;
+  readonly instances: readonly WebniteCoarseProxyInstance[];
 }
 
 export interface WebnitePrewarmProgress {
@@ -54,6 +84,12 @@ export interface WebniteSystemOptions {
   statsReadbackInterval?: number;
   /** Default instance capacity allocated per new asset batch (default 16). */
   initialBatchCapacity?: number;
+  /**
+   * Track previous-frame per-instance world matrices in a dedicated GPU storage buffer so
+   * Three.js MRT `velocity` passes (TRAA, MotionBlur, WebLumen temporal GI) produce exact
+   * motion vectors for moving Webnite instances (default false; uses 6/8 vertex storage slots).
+   */
+  enableVelocity?: boolean;
 }
 
 /**
@@ -77,9 +113,12 @@ export class WebniteSystem {
   private readonly _batches = new Map<string, AssetBatch>();
   private readonly _meshToBatchKey = new Map<WebniteMesh, string>();
   private readonly _assemblies = new Set<WebniteAssembly>();
+  private readonly _prevWorldMatrices = new WeakMap<WebniteMesh, Float32Array>();
   private readonly _initialBatchCapacity: number;
+  private readonly _enableVelocity: boolean;
   private _vizMode: VisualizationMode;
   private _enabled = true;
+  private _revision = 0;
 
   private readonly _frustum = new THREE.Frustum();
   private readonly _projScreenMatrix = new THREE.Matrix4();
@@ -100,6 +139,7 @@ export class WebniteSystem {
     this._vizMode = options.visualizationMode ?? 'pbr';
     this.statsReadbackInterval = options.statsReadbackInterval ?? 8;
     this._initialBatchCapacity = Math.max(1, options.initialBatchCapacity ?? 16);
+    this._enableVelocity = Boolean(options.enableVelocity);
 
     this._globalState = new WebniteGlobalComputeState();
     this._stats = {
@@ -316,6 +356,7 @@ export class WebniteSystem {
     }
 
     this._meshToBatchKey.set(mesh, key);
+    this._revision++;
     return this;
   }
 
@@ -374,6 +415,10 @@ export class WebniteSystem {
       }
     }
 
+    if (grouped.size > 0) {
+      this._revision++;
+    }
+
     return this;
   }
 
@@ -396,6 +441,7 @@ export class WebniteSystem {
         }
       }
     }
+    this._revision++;
     return this;
   }
 
@@ -418,6 +464,7 @@ export class WebniteSystem {
   public setEnabled(enabled: boolean): void {
     if (this._enabled === enabled) return;
     this._enabled = enabled;
+    this._revision++;
     for (const batch of this._batches.values()) {
       batch.proxyMesh.visible = enabled && batch.instances.length > 0;
     }
@@ -435,6 +482,58 @@ export class WebniteSystem {
   /** Latest GPU-verified telemetry snapshot. */
   public getStats(): Readonly<WebniteStats> {
     return this._stats;
+  }
+
+  /** Monotonic revision counter incremented whenever batches/instances/enabled state changes. */
+  public getRevision(): number {
+    return this._revision;
+  }
+
+  /** Whether per-instance previous-frame motion vector tracking is enabled. */
+  public isVelocityEnabled(): boolean {
+    return this._enableVelocity;
+  }
+
+  /**
+   * Export coarse world-space proxy metadata (root-level cluster bounding spheres + active
+   * instance transforms & representative material colors) for external GI / occlusion /
+   * physics systems such as WebLumen without coupling Webnite to any lighting pipeline.
+   */
+  public getCoarseProxyBatches(): WebniteCoarseProxyBatch[] {
+    if (!this._enabled) return [];
+    const out: WebniteCoarseProxyBatch[] = [];
+    for (const batch of this._batches.values()) {
+      if (batch.instances.length === 0) continue;
+      const instances: WebniteCoarseProxyInstance[] = [];
+      for (let i = 0; i < batch.instances.length; i++) {
+        const inst = batch.instances[i];
+        if (!inst.visible) continue;
+        if (inst.matrixAutoUpdate || inst.matrixWorldNeedsUpdate) {
+          inst.updateWorldMatrix(true, false);
+        }
+        instances.push({
+          mesh: inst,
+          matrixWorld: inst.matrixWorld,
+          color: inst.color,
+          visible: inst.visible,
+          customParam: inst.customParam,
+        });
+      }
+      if (instances.length === 0) continue;
+      out.push({
+        batchKey: batch.key,
+        geometry: batch.geometry,
+        localBounds: batch.geometry.bounds,
+        coarseClusterBounds: batch.geometry.getCoarseBounds(),
+        albedoTint: new THREE.Color(batch.materialOptions.color ?? 0xffffff),
+        emissiveColor: new THREE.Color(batch.materialOptions.emissive ?? 0x000000),
+        emissiveIntensity: batch.materialOptions.emissiveIntensity ?? 0,
+        useInstanceColor: batch.materialOptions.useInstanceColor === true,
+        castShadow: Boolean(batch.materialOptions.castShadow),
+        instances,
+      });
+    }
+    return out;
   }
 
   /**
@@ -498,7 +597,9 @@ export class WebniteSystem {
       }
 
       const dataArr = batch.instanceDataArray;
+      const prevArr = batch.prevInstanceDataArray;
       const floatStride = INSTANCE_VEC4_STRIDE * 4; // 24 floats per instance
+      const prevFloatStride = PREV_INSTANCE_VEC4_STRIDE * 4; // 16 floats per instance
       let visibleInBatch = 0;
 
       for (let i = 0; i < count; i++) {
@@ -509,6 +610,20 @@ export class WebniteSystem {
         const e = inst.matrixWorld.elements;
         const base = i * floatStride;
         dataArr.set(e, base);
+
+        if (prevArr) {
+          let prevMat = this._prevWorldMatrices.get(inst);
+          const prevBase = i * prevFloatStride;
+          if (!prevMat) {
+            prevMat = new Float32Array(16);
+            prevMat.set(e);
+            this._prevWorldMatrices.set(inst, prevMat);
+            prevArr.set(e, prevBase);
+          } else {
+            prevArr.set(prevMat, prevBase);
+            prevMat.set(e);
+          }
+        }
 
         // Compute max axis scale directly from matrix columns (avoids full TRS decompose overhead!)
         const sx = Math.hypot(e[0], e[1], e[2]);
@@ -541,6 +656,9 @@ export class WebniteSystem {
       batch.proxyMesh.visible = true;
       activeDrawCalls++;
       batch.instanceBuffer.needsUpdate = true;
+      if (batch.prevInstanceBuffer) {
+        batch.prevInstanceBuffer.needsUpdate = true;
+      }
       batch.kernels.uActiveWorkItems.value = count * batch.geometry.clusterCount;
 
       resetPasses.push(batch.kernels.resetBatchCompute);
@@ -631,6 +749,12 @@ export class WebniteSystem {
   ): AssetBatch {
     const instanceDataArray = new Float32Array(capacity * INSTANCE_VEC4_STRIDE * 4);
     const instanceBuffer = new StorageBufferAttribute(instanceDataArray, 4);
+    const prevInstanceDataArray = this._enableVelocity
+      ? new Float32Array(capacity * PREV_INSTANCE_VEC4_STRIDE * 4)
+      : null;
+    const prevInstanceBuffer = prevInstanceDataArray
+      ? new StorageBufferAttribute(prevInstanceDataArray, 4)
+      : null;
 
     const kernels = createAssetBatchComputeKernels(
       this._globalState,
@@ -639,13 +763,17 @@ export class WebniteSystem {
       capacity
     );
 
+    const effectiveMaterialOptions: WebniteMaterialOptions = prevInstanceBuffer
+      ? { ...materialOptions, prevInstanceBuffer }
+      : materialOptions;
+
     const materialHandle = createWebniteMaterial(
       geometry,
       kernels.visibleClustersBuffer,
       instanceBuffer,
       kernels.maxVisibleClusters,
       capacity,
-      materialOptions
+      effectiveMaterialOptions
     );
     materialHandle.setVisualizationMode(this._vizMode);
 
@@ -675,6 +803,8 @@ export class WebniteSystem {
       preRegistered,
       instanceDataArray,
       instanceBuffer,
+      prevInstanceDataArray,
+      prevInstanceBuffer,
       kernels,
       materialHandle,
       proxyGeometry,

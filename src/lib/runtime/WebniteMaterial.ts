@@ -14,6 +14,7 @@ import {
   min,
   mix,
   normalize,
+  positionPrevious,
   round,
   select,
   sin,
@@ -40,6 +41,12 @@ import type { WebniteGeometry } from './WebniteGeometry.js';
  */
 export const INSTANCE_VEC4_STRIDE = 6;
 
+/**
+ * Interleaved vec4 stride per instance in `prevInstanceBuffer` (when velocity MRT is enabled):
+ *   [0..3] = previous-frame 4x4 model matrix columns
+ */
+export const PREV_INSTANCE_VEC4_STRIDE = 4;
+
 export interface WebniteMaterialContext {
   readonly vUv: any;
   readonly vWorldPosition: any;
@@ -51,6 +58,8 @@ export interface WebniteMaterialContext {
   readonly vizModeUniform: ReturnType<typeof uniform>;
   /** Vertex-stage pulled world position (0,0,0 for discarded padding triangles). */
   readonly worldPosNode: any;
+  /** Vertex-stage previous-frame pulled world position (equals worldPosNode when velocity is disabled). */
+  readonly prevWorldPosNode: any;
   /** Vertex-stage local mesh position before instance transform. */
   readonly localPosNode: any;
   /** Vertex-stage world origin (translation column) of this instance. */
@@ -102,6 +111,12 @@ export interface WebniteMaterialOptions {
   castShadow?: boolean;
   /** Whether the batched indirect draw proxy mesh receives shadows (default false). */
   receiveShadow?: boolean;
+  /**
+   * Optional previous-frame instance transform storage buffer (4 vec4s/instance).
+   * Managed automatically by `WebniteSystem` when `enableVelocity: true` so Three.js
+   * MRT `velocity` passes (TRAA, MotionBlur, WebLumen) emit exact per-instance motion vectors.
+   */
+  prevInstanceBuffer?: StorageBufferAttribute | null;
   /**
    * Optional general-purpose TSL extension hook invoked after Webnite installs its vertex-pulling
    * position/normal/color/PBR nodes, letting callers layer custom TSL nodes (e.g. dynamic emissive,
@@ -197,6 +212,14 @@ export function createWebniteMaterial(
     'vec4',
     maxInstances * INSTANCE_VEC4_STRIDE
   ).toReadOnly();
+  // Optional 6th read-only storage buffer for per-instance motion vectors (still <= WebGPU's 8 limit!)
+  const prevInstancePoolNode = options.prevInstanceBuffer
+    ? storage(
+        options.prevInstanceBuffer,
+        'vec4',
+        maxInstances * PREV_INSTANCE_VEC4_STRIDE
+      ).toReadOnly()
+    : null;
 
   // Plain JS helper (NOT wrapped in Fn) that builds TSL nodes for current vertex's cluster lookup
   const buildVertexLookup = () => {
@@ -228,6 +251,39 @@ export function createWebniteMaterial(
   };
 
   // World-space vertex position (padding triangles collapse to zero-area at origin -> instant HW discard)
+  // Also populates Three.js `positionPrevious` so MRT `velocity` passes (TRAA / WebLumen) work
+  // accurately on both static and moving Webnite instances without a dummy geometry `position` attribute.
+  const pulledPrevWorldPosition = Fn(() => {
+    const info = buildVertexLookup();
+    const posU = vertexPoolNode.element(info.vBase);
+    const localPos = posU.xyz;
+
+    if (prevInstancePoolNode) {
+      const pBase = info.instIdx.mul(uint(PREV_INSTANCE_VEC4_STRIDE));
+      const p0 = prevInstancePoolNode.element(pBase).xyz;
+      const p1 = prevInstancePoolNode.element(pBase.add(uint(1))).xyz;
+      const p2 = prevInstancePoolNode.element(pBase.add(uint(2))).xyz;
+      const p3 = prevInstancePoolNode.element(pBase.add(uint(3))).xyz;
+      const prevWp = p0
+        .mul(localPos.x)
+        .add(p1.mul(localPos.y))
+        .add(p2.mul(localPos.z))
+        .add(p3);
+      return select(info.isValid, prevWp, vec3(0.0, 0.0, 0.0));
+    }
+
+    const c0 = instancePoolNode.element(info.mBase).xyz;
+    const c1 = instancePoolNode.element(info.mBase.add(uint(1))).xyz;
+    const c2 = instancePoolNode.element(info.mBase.add(uint(2))).xyz;
+    const c3 = instancePoolNode.element(info.mBase.add(uint(3))).xyz;
+    const wp = c0
+      .mul(localPos.x)
+      .add(c1.mul(localPos.y))
+      .add(c2.mul(localPos.z))
+      .add(c3);
+    return select(info.isValid, wp, vec3(0.0, 0.0, 0.0));
+  });
+
   const pulledWorldPosition = Fn(() => {
     const info = buildVertexLookup();
     const posU = vertexPoolNode.element(info.vBase);
@@ -244,7 +300,25 @@ export function createWebniteMaterial(
       .add(c2.mul(localPos.z))
       .add(c3);
 
-    return select(info.isValid, wp, vec3(0.0, 0.0, 0.0));
+    const finalWp = select(info.isValid, wp, vec3(0.0, 0.0, 0.0));
+
+    if (prevInstancePoolNode) {
+      const pBase = info.instIdx.mul(uint(PREV_INSTANCE_VEC4_STRIDE));
+      const p0 = prevInstancePoolNode.element(pBase).xyz;
+      const p1 = prevInstancePoolNode.element(pBase.add(uint(1))).xyz;
+      const p2 = prevInstancePoolNode.element(pBase.add(uint(2))).xyz;
+      const p3 = prevInstancePoolNode.element(pBase.add(uint(3))).xyz;
+      const prevWp = p0
+        .mul(localPos.x)
+        .add(p1.mul(localPos.y))
+        .add(p2.mul(localPos.z))
+        .add(p3);
+      positionPrevious.assign(select(info.isValid, prevWp, vec3(0.0, 0.0, 0.0)));
+    } else {
+      positionPrevious.assign(finalWp);
+    }
+
+    return finalWp;
   });
 
   const pulledWorldNormal = Fn(() => {
@@ -315,6 +389,7 @@ export function createWebniteMaterial(
   });
 
   const worldPosNode = pulledWorldPosition();
+  const prevWorldPosNode = prevInstancePoolNode ? pulledPrevWorldPosition() : worldPosNode;
   const localPosNode = pulledLocalPosition();
   const instanceOriginNode = pulledInstanceOrigin();
   const isValidNode = pulledIsValid();
@@ -500,6 +575,7 @@ export function createWebniteMaterial(
       vInstanceParam,
       vizModeUniform,
       worldPosNode,
+      prevWorldPosNode,
       localPosNode,
       instanceOriginNode,
       isValidNode,

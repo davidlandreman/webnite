@@ -17,6 +17,8 @@ export type {
   WebniteAssemblyPartSpec,
 } from './runtime/WebniteAssembly.js';
 export {
+  INSTANCE_VEC4_STRIDE,
+  PREV_INSTANCE_VEC4_STRIDE,
   createWebniteMaterial,
   VIZ_MODE_TO_INT,
 } from './runtime/WebniteMaterial.js';
@@ -34,6 +36,8 @@ export {
 export type { BudgetControllerConfig } from './runtime/WebniteBudgetController.js';
 export { WebniteSystem } from './runtime/WebniteRendererExtension.js';
 export type {
+  WebniteCoarseProxyBatch,
+  WebniteCoarseProxyInstance,
   WebnitePrewarmProgress,
   WebniteSystemOptions,
 } from './runtime/WebniteRendererExtension.js';

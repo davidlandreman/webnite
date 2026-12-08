@@ -1,6 +1,6 @@
 import { StorageBufferAttribute } from 'three/webgpu';
 import { decodeWnite } from '../format/wniteFormat.js';
-import type { BoundingSphere, ClusterDAG } from '../types.js';
+import type { BoundingSphere, ClusterDAG, ClusterDescriptor } from '../types.js';
 
 /**
  * Interleaved vec4 stride per vertex in `vertexBuffer`:
@@ -45,6 +45,9 @@ export class WebniteGeometry {
 
   /** Per-cluster uint draw metadata: uvec4(indexOffset, triangleCount, lodLevel, groupId). */
   public readonly clusterDrawMetaBuffer: StorageBufferAttribute;
+
+  private _rootClustersCache: readonly ClusterDescriptor[] | null = null;
+  private _coarseBoundsCache: readonly BoundingSphere[] | null = null;
 
   constructor(dag: ClusterDAG) {
     this.dag = dag;
@@ -125,6 +128,33 @@ export class WebniteGeometry {
 
     this.clusterFloatBuffer = new StorageBufferAttribute(cFloats, 4);
     this.clusterDrawMetaBuffer = new StorageBufferAttribute(cDrawMeta, 4);
+  }
+
+  /**
+   * Return the coarsest (root-level) clusters of this DAG.
+   * Useful for external GI / occlusion / physics systems (e.g. WebLumen) that need a
+   * compact world-space proxy representation without decoding full LOD-0 geometry.
+   */
+  public getRootClusters(): readonly ClusterDescriptor[] {
+    if (this._rootClustersCache) return this._rootClustersCache;
+    let maxLevel = 0;
+    for (let i = 0; i < this.dag.clusters.length; i++) {
+      const lvl = this.dag.clusters[i].lodLevel;
+      if (lvl > maxLevel) maxLevel = lvl;
+    }
+    this._rootClustersCache = this.dag.clusters.filter((c) => c.lodLevel === maxLevel);
+    return this._rootClustersCache;
+  }
+
+  /**
+   * Return tight local-space bounding spheres for the coarsest (root-level) clusters.
+   */
+  public getCoarseBounds(): readonly BoundingSphere[] {
+    if (this._coarseBoundsCache) return this._coarseBoundsCache;
+    const roots = this.getRootClusters();
+    this._coarseBoundsCache =
+      roots.length > 0 ? roots.map((c) => ({ ...c.bounds })) : [{ ...this.bounds }];
+    return this._coarseBoundsCache;
   }
 
   /** Fetch and decode a binary `.wnite` asset from a URL. */
