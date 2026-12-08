@@ -3,6 +3,10 @@
   "version": "0.1.0",
   "description": "Nanite-equivalent virtualized micro-polygon cluster-DAG geometry extension for Three.js WebGPU",
   "type": "module",
+  "files": [
+    "dist/lib",
+    "README.md"
+  ],
   "exports": {
     ".": {
       "types": "./dist/lib/index.d.ts",
