@@ -6,6 +6,8 @@ export { buildClusterDAG, evaluateDagCutCPU } from './buildClusterDAG.js';
 export { meshletize } from './meshletize.js';
 export { partitionClusterGroups } from './clusterGraph.js';
 export { simplifyClusterGroup } from './simplifyGroup.js';
+export { simplifyFoliageGroup } from './simplifyFoliage.js';
+export type { DynamicVertexPool, SimplifyFoliageResult } from './simplifyFoliage.js';
 export { subdivideAndDisplaceMesh } from './displaceMesh.js';
 export type { DisplacementMapData } from './displaceMesh.js';
 export {

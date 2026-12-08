@@ -144,8 +144,48 @@ export interface BuildDAGOptions {
   normalWeight?: number;
   /** Weight for UV preservation during QEM simplification (default 1.0). */
   uvWeight?: number;
+  /**
+   * Simplification strategy:
+   * - `'surface'` (default): connected-surface boundary-locked QEM edge collapse.
+   * - `'foliage'`: stochastic area-preserving pruning for disconnected 3D leaves/twigs;
+   *   drops a fraction of disconnected leaf components per level and scales survivors
+   *   around their centroids so projected canopy area and fullness hold at distance.
+   */
+  simplifyMode?: 'surface' | 'foliage';
+  /** Fraction of leaf components retained per LOD level in `'foliage'` mode (default 0.52). */
+  foliageKeepRatio?: number;
+  /** Max per-level area-preserving inflation scale for surviving leaves (default 1.48). */
+  foliageMaxScalePerLevel?: number;
+  /** Extra world-space padding added to cluster frustum bounds (e.g. for vertex wind sway). */
+  boundsInflation?: number;
+  /** Disable normal-cone backface culling on all clusters (ideal for thin 3D double-sided leaves). */
+  disableBackfaceCulling?: boolean;
   /** Optional progress callback. */
   onProgress?: (info: { level: number; clusters: number; triangles: number }) => void;
+}
+
+/** Single placement of a shared WebniteGeometry part inside a hierarchical Assembly. */
+export interface AssemblyPartPlacement {
+  /** Index into the blueprint's shared `parts` array. */
+  readonly partIndex: number;
+  /** Column-major 4x4 local transform (16 floats, Three.js Matrix4.elements layout). */
+  readonly matrix: readonly number[] | Float32Array;
+  /**
+   * Optional pruning survival priority in [0, 1] (default 0.5).
+   * Higher values survive when `WebniteAssembly.pruningDensity < 1.0`.
+   */
+  readonly keepPriority?: number;
+  /**
+   * Optional per-part scalar hint (e.g. normalized height [0..1] for hierarchical wind sway).
+   */
+  readonly partParam?: number;
+}
+
+/** Serializable descriptor for a hierarchical Webnite Assembly (e.g. a structural tree variant). */
+export interface AssemblyBlueprintData {
+  readonly id: string;
+  readonly bounds: BoundingSphere;
+  readonly placements: readonly AssemblyPartPlacement[];
 }
 
 /** Runtime complexity budgeting mode. */

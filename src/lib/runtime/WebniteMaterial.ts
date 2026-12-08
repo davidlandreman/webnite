@@ -49,6 +49,14 @@ export interface WebniteMaterialContext {
   readonly vInstanceColor: any;
   readonly vInstanceParam: any;
   readonly vizModeUniform: ReturnType<typeof uniform>;
+  /** Vertex-stage pulled world position (0,0,0 for discarded padding triangles). */
+  readonly worldPosNode: any;
+  /** Vertex-stage local mesh position before instance transform. */
+  readonly localPosNode: any;
+  /** Vertex-stage world origin (translation column) of this instance. */
+  readonly instanceOriginNode: any;
+  /** Vertex-stage boolean node: true for real cluster triangles, false for padded corners. */
+  readonly isValidNode: any;
 }
 
 export interface WebniteMaterialOptions {
@@ -291,7 +299,25 @@ export function createWebniteMaterial(
     return instancePoolNode.element(info.mBase.add(uint(5)));
   });
 
+  const pulledLocalPosition = Fn(() => {
+    const info = buildVertexLookup();
+    return vertexPoolNode.element(info.vBase).xyz;
+  });
+
+  const pulledInstanceOrigin = Fn(() => {
+    const info = buildVertexLookup();
+    return instancePoolNode.element(info.mBase.add(uint(3))).xyz;
+  });
+
+  const pulledIsValid = Fn(() => {
+    const info = buildVertexLookup();
+    return info.isValid;
+  });
+
   const worldPosNode = pulledWorldPosition();
+  const localPosNode = pulledLocalPosition();
+  const instanceOriginNode = pulledInstanceOrigin();
+  const isValidNode = pulledIsValid();
   material.positionNode = worldPosNode;
 
   const vUv = varying(pulledUv(), 'vWebniteUv');
@@ -473,6 +499,10 @@ export function createWebniteMaterial(
       vInstanceColor,
       vInstanceParam,
       vizModeUniform,
+      worldPosNode,
+      localPosNode,
+      instanceOriginNode,
+      isValidNode,
     });
   }
 

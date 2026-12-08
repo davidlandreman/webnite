@@ -15,6 +15,8 @@ import type {
 import { computePointsBoundingSphere, mergeSpheres } from './bounds.js';
 import { partitionClusterGroups } from './clusterGraph.js';
 import { meshletize } from './meshletize.js';
+import { simplifyFoliageGroup } from './simplifyFoliage.js';
+import type { DynamicVertexPool } from './simplifyFoliage.js';
 import { simplifyClusterGroup } from './simplifyGroup.js';
 import { buildCanonicalPositionRemap, computeVertexTangents } from './tangents.js';
 
@@ -59,6 +61,11 @@ export async function buildClusterDAG(
   const maxLevels = options.maxLevels ?? 16;
   const normalWeight = options.normalWeight ?? 0.2;
   const uvWeight = options.uvWeight ?? 0.05;
+  const simplifyMode = options.simplifyMode ?? 'surface';
+  const foliageKeepRatio = options.foliageKeepRatio ?? 0.52;
+  const foliageMaxScalePerLevel = options.foliageMaxScalePerLevel ?? 1.48;
+  const boundsInflation = Math.max(0, options.boundsInflation ?? 0);
+  const disableBackfaceCulling = options.disableBackfaceCulling ?? simplifyMode === 'foliage';
 
   const vertexCount = Math.floor(mesh.positions.length / 3);
   if (vertexCount === 0 || mesh.indices.length < 3) {
@@ -96,6 +103,20 @@ export async function buildClusterDAG(
   const weldEpsilon = Math.max(meshBounds.radius * 1e-5, 1e-6);
   const positionRemap = buildCanonicalPositionRemap(mesh.positions, weldEpsilon);
   const minErrorEpsilon = Math.max(meshBounds.radius * 1e-5, 1e-6);
+
+  // Dynamic vertex pool used only in `'foliage'` mode so coarser LODs can append
+  // area-preserving scaled survivor leaf vertices cleanly.
+  const foliagePool: DynamicVertexPool | null =
+    simplifyMode === 'foliage'
+      ? {
+          positions: Array.from(mesh.positions),
+          normals: Array.from(normals),
+          uvs: Array.from(mesh.uvs),
+          tangents: Array.from(tangents),
+          positionRemap: Array.from(positionRemap),
+          vertexCount,
+        }
+      : null;
 
   // --- Level 0: Partition full-detail source mesh into leaf clusters ---
   const lod0Built = await meshletize(
@@ -138,18 +159,20 @@ export async function buildClusterDAG(
   let level = 0;
 
   while (currentLevel.length > 1 && level < maxLevels - 1) {
-    const groups = partitionClusterGroups(currentLevel, positionRemap, activeGroupSize);
+    const activeVertCount = foliagePool ? foliagePool.vertexCount : vertexCount;
+    const activeRemap = foliagePool ? Uint32Array.from(foliagePool.positionRemap) : positionRemap;
+    const groups = partitionClusterGroups(currentLevel, activeRemap, activeGroupSize);
 
     // Identify inter-group boundary canonical positions:
     // Any canonical position referenced by >1 group at this level MUST be locked!
-    const posSeenByGroup = new Int32Array(vertexCount).fill(-1);
-    const lockedCanonical = new Uint8Array(vertexCount);
+    const posSeenByGroup = new Int32Array(activeVertCount).fill(-1);
+    const lockedCanonical = new Uint8Array(activeVertCount);
 
     for (let gIdx = 0; gIdx < groups.length; gIdx++) {
       for (const localC of groups[gIdx]) {
         const idx = currentLevel[localC].indices;
         for (let i = 0; i < idx.length; i++) {
-          const canon = positionRemap[idx[i]];
+          const canon = activeRemap[idx[i]];
           const prev = posSeenByGroup[canon];
           if (prev === -1) {
             posSeenByGroup[canon] = gIdx;
@@ -180,6 +203,8 @@ export async function buildClusterDAG(
     }
 
     const proposals: GroupProposal[] = [];
+    // Snapshot foliage pool size so retries (if group size escalates) roll back cleanly
+    const foliagePoolStartVerts = foliagePool ? foliagePool.vertexCount : 0;
 
     for (let gIdx = 0; gIdx < groups.length; gIdx++) {
       const memberLocalIds = groups[gIdx];
@@ -196,23 +221,43 @@ export async function buildClusterDAG(
         cursor += mc.indices.length;
       }
 
-      // Simplify merged group with inter-group boundary vertices strictly locked
-      const simplified = await simplifyClusterGroup(
-        mergedIndices,
-        mesh.positions,
-        normals,
-        mesh.uvs,
-        positionRemap,
-        lockedCanonical,
-        0.5,
-        normalWeight,
-        uvWeight
-      );
+      // Simplify merged group: area-preserving stochastic pruning for foliage, or boundary-locked QEM for surfaces
+      let simplifiedIndices: Uint32Array;
+      let simplifiedError: number;
+      let activePositions: Float32Array;
+
+      if (foliagePool) {
+        const foliageRes = simplifyFoliageGroup(
+          mergedIndices,
+          foliagePool,
+          foliageKeepRatio,
+          foliageMaxScalePerLevel,
+          level * 31 + gIdx
+        );
+        simplifiedIndices = foliageRes.indices;
+        simplifiedError = foliageRes.error;
+        activePositions = new Float32Array(foliagePool.positions);
+      } else {
+        const simplified = await simplifyClusterGroup(
+          mergedIndices,
+          mesh.positions,
+          normals,
+          mesh.uvs,
+          positionRemap,
+          lockedCanonical,
+          0.5,
+          normalWeight,
+          uvWeight
+        );
+        simplifiedIndices = simplified.indices;
+        simplifiedError = simplified.error;
+        activePositions = mesh.positions;
+      }
 
       // Re-partition simplified geometry into parent clusters (1..2 clusters typically)
       const parentBuilt = await meshletize(
-        simplified.indices,
-        mesh.positions,
+        simplifiedIndices,
+        activePositions,
         maxClusterTriangles,
         maxClusterVertices
       );
@@ -237,7 +282,7 @@ export async function buildClusterDAG(
       const groupBound = mergeSpheres(spheresToEnclose);
 
       // Monotonic cumulative error: strictly greater than every child's selfError
-      const rawNextError = maxChildSelfError + simplified.error;
+      const rawNextError = maxChildSelfError + simplifiedError;
       const groupError = Math.max(
         rawNextError,
         maxChildSelfError * 1.05 + minErrorEpsilon
@@ -266,6 +311,14 @@ export async function buildClusterDAG(
       nextTris > currentTris * 0.85 &&
       activeGroupSize < currentLevel.length
     ) {
+      if (foliagePool) {
+        foliagePool.positions.length = foliagePoolStartVerts * 3;
+        foliagePool.normals.length = foliagePoolStartVerts * 3;
+        foliagePool.uvs.length = foliagePoolStartVerts * 2;
+        foliagePool.tangents.length = foliagePoolStartVerts * 4;
+        foliagePool.positionRemap.length = foliagePoolStartVerts;
+        foliagePool.vertexCount = foliagePoolStartVerts;
+      }
       activeGroupSize = Math.min(currentLevel.length, activeGroupSize * 2);
       continue;
     }
@@ -273,6 +326,14 @@ export async function buildClusterDAG(
     // If all remaining clusters are already in 1 single group and made no further reduction,
     // stop BEFORE committing a redundant duplicate root level.
     if (groups.length === 1 && nextTris >= currentTris * 0.95 && nextClusterCount >= currentLevel.length) {
+      if (foliagePool) {
+        foliagePool.positions.length = foliagePoolStartVerts * 3;
+        foliagePool.normals.length = foliagePoolStartVerts * 3;
+        foliagePool.uvs.length = foliagePoolStartVerts * 2;
+        foliagePool.tangents.length = foliagePoolStartVerts * 4;
+        foliagePool.positionRemap.length = foliagePoolStartVerts;
+        foliagePool.vertexCount = foliagePoolStartVerts;
+      }
       break;
     }
 
@@ -349,12 +410,22 @@ export async function buildClusterDAG(
       groupId: c.groupId,
       indexOffset,
       triangleCount: c.triangleCount,
-      bounds: c.bounds,
+      bounds:
+        boundsInflation > 0
+          ? {
+              cx: c.bounds.cx,
+              cy: c.bounds.cy,
+              cz: c.bounds.cz,
+              radius: c.bounds.radius + boundsInflation,
+            }
+          : c.bounds,
       selfBound: c.selfBound,
       selfError: c.selfError,
       parentBound: c.parentBound,
       parentError: c.parentError,
-      cone: c.cone,
+      cone: disableBackfaceCulling
+        ? { ax: c.cone.ax, ay: c.cone.ay, az: c.cone.az, cutoff: 2.0 }
+        : c.cone,
     };
 
     indexOffset += c.indices.length;
@@ -380,16 +451,33 @@ export async function buildClusterDAG(
       maxError: s.maxError,
     }));
 
+  const finalPositions = foliagePool
+    ? new Float32Array(foliagePool.positions)
+    : new Float32Array(mesh.positions);
+  const finalNormals = foliagePool ? new Float32Array(foliagePool.normals) : normals;
+  const finalUvs = foliagePool ? new Float32Array(foliagePool.uvs) : new Float32Array(mesh.uvs);
+  const finalTangents = foliagePool ? new Float32Array(foliagePool.tangents) : tangents;
+  const finalVertexCount = foliagePool ? foliagePool.vertexCount : vertexCount;
+  const finalMeshBounds =
+    boundsInflation > 0
+      ? {
+          cx: meshBounds.cx,
+          cy: meshBounds.cy,
+          cz: meshBounds.cz,
+          radius: meshBounds.radius + boundsInflation,
+        }
+      : meshBounds;
+
   return {
-    bounds: meshBounds,
+    bounds: finalMeshBounds,
     levelCount: levelStats.length,
     lod0TriangleCount,
     totalClusterTriangles: Math.floor(totalIndices / 3),
-    vertexCount,
-    positions: new Float32Array(mesh.positions),
-    normals,
-    uvs: new Float32Array(mesh.uvs),
-    tangents,
+    vertexCount: finalVertexCount,
+    positions: finalPositions,
+    normals: finalNormals,
+    uvs: finalUvs,
+    tangents: finalTangents,
     clusterIndices,
     clusters: descriptors,
     levelStats,

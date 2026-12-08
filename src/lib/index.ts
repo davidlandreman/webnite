@@ -8,6 +8,15 @@ export { decodeWnite, encodeWnite, WNITE_MAGIC, WNITE_VERSION } from './format/w
 export { WebniteGeometry } from './runtime/WebniteGeometry.js';
 export { WebniteMesh } from './runtime/WebniteMesh.js';
 export {
+  WebniteAssembly,
+  WebniteAssemblyBlueprint,
+} from './runtime/WebniteAssembly.js';
+export type {
+  WebniteAssemblyBlueprintOptions,
+  WebniteAssemblyOptions,
+  WebniteAssemblyPartSpec,
+} from './runtime/WebniteAssembly.js';
+export {
   createWebniteMaterial,
   VIZ_MODE_TO_INT,
 } from './runtime/WebniteMaterial.js';

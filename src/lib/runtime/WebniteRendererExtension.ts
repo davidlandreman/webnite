@@ -13,6 +13,7 @@ import {
   createAssetBatchComputeKernels,
 } from './WebniteComputePipeline.js';
 import type { AssetBatchComputeKernels } from './WebniteComputePipeline.js';
+import type { WebniteAssembly, WebniteAssemblyBlueprint } from './WebniteAssembly.js';
 import type { WebniteGeometry } from './WebniteGeometry.js';
 import { INSTANCE_VEC4_STRIDE, createWebniteMaterial } from './WebniteMaterial.js';
 import type { WebniteMaterialHandle, WebniteMaterialOptions } from './WebniteMaterial.js';
@@ -75,15 +76,13 @@ export class WebniteSystem {
   private readonly _globalState: WebniteGlobalComputeState;
   private readonly _batches = new Map<string, AssetBatch>();
   private readonly _meshToBatchKey = new Map<WebniteMesh, string>();
+  private readonly _assemblies = new Set<WebniteAssembly>();
   private readonly _initialBatchCapacity: number;
   private _vizMode: VisualizationMode;
   private _enabled = true;
 
   private readonly _frustum = new THREE.Frustum();
   private readonly _projScreenMatrix = new THREE.Matrix4();
-  private readonly _tmpScale = new THREE.Vector3();
-  private readonly _tmpPos = new THREE.Vector3();
-  private readonly _tmpQuat = new THREE.Quaternion();
   private readonly _frozenCamPos = new THREE.Vector3();
   private readonly _frozenFrustumPlanes = Array.from({ length: 6 }, () => new THREE.Vector4());
   private _frozenProjScale = 800;
@@ -211,6 +210,71 @@ export class WebniteSystem {
       }
     }
     onProgress?.({ stage: 'render', completed: totalRender, total: totalRender });
+  }
+
+  /**
+   * Pre-register all batches referenced by a `WebniteAssemblyBlueprint` (base trunk + all shared
+   * sub-parts) at their declared capacities so `prewarm()` compiles every compute & render
+   * pipeline asynchronously during startup.
+   */
+  public registerAssemblyBlueprint(blueprint: WebniteAssemblyBlueprint): this {
+    if (blueprint.basePart) {
+      this.registerBatch(
+        blueprint.basePart.batchKey,
+        blueprint.basePart.geometry,
+        blueprint.basePart.materialOptions,
+        blueprint.basePart.capacity ?? this._initialBatchCapacity
+      );
+    }
+    for (const part of blueprint.parts) {
+      this.registerBatch(
+        part.batchKey,
+        part.geometry,
+        part.materialOptions,
+        part.capacity ?? this._initialBatchCapacity
+      );
+    }
+    return this;
+  }
+
+  /**
+   * Add a hierarchical `WebniteAssembly` instance to the scene and virtualized GPU pipeline.
+   * All shared part placements automatically batch into 1 GPU indirect draw call per shared part!
+   */
+  public addAssembly(assembly: WebniteAssembly): this {
+    if (this._assemblies.has(assembly)) return this;
+    this._assemblies.add(assembly);
+    this.scene.add(assembly);
+    assembly.syncChildren();
+    this.addMany(assembly._childMeshes);
+    return this;
+  }
+
+  /** Add multiple `WebniteAssembly` instances in a single batched pass. */
+  public addAssemblies(assemblies: readonly WebniteAssembly[]): this {
+    const allChildren: WebniteMesh[] = [];
+    for (const asm of assemblies) {
+      if (this._assemblies.has(asm)) continue;
+      this._assemblies.add(asm);
+      this.scene.add(asm);
+      asm.syncChildren();
+      for (const ch of asm._childMeshes) allChildren.push(ch);
+    }
+    if (allChildren.length > 0) {
+      this.addMany(allChildren);
+    }
+    return this;
+  }
+
+  /** Remove a `WebniteAssembly` instance and all of its composed part handles cleanly. */
+  public removeAssembly(assembly: WebniteAssembly): this {
+    if (!this._assemblies.has(assembly)) return this;
+    this._assemblies.delete(assembly);
+    this.scene.remove(assembly);
+    for (const ch of assembly._childMeshes) {
+      this.remove(ch);
+    }
+    return this;
   }
 
   /** Add a WebniteMesh instance to the scene and virtualized GPU pipeline. */
@@ -439,18 +503,18 @@ export class WebniteSystem {
 
       for (let i = 0; i < count; i++) {
         const inst = batch.instances[i];
-        inst.updateWorldMatrix(true, false);
+        if (inst.matrixAutoUpdate || inst.matrixWorldNeedsUpdate) {
+          inst.updateWorldMatrix(true, false);
+        }
         const e = inst.matrixWorld.elements;
         const base = i * floatStride;
         dataArr.set(e, base);
 
-        inst.matrixWorld.decompose(this._tmpPos, this._tmpQuat, this._tmpScale);
-        const maxScale = Math.max(
-          Math.abs(this._tmpScale.x),
-          Math.abs(this._tmpScale.y),
-          Math.abs(this._tmpScale.z),
-          1e-5
-        );
+        // Compute max axis scale directly from matrix columns (avoids full TRS decompose overhead!)
+        const sx = Math.hypot(e[0], e[1], e[2]);
+        const sy = Math.hypot(e[4], e[5], e[6]);
+        const sz = Math.hypot(e[8], e[9], e[10]);
+        const maxScale = Math.max(sx, sy, sz, 1e-5);
 
         const isVis = inst.visible ? 1.0 : 0.0;
         dataArr[base + 16] = maxScale;
@@ -543,6 +607,7 @@ export class WebniteSystem {
     }
     this._batches.clear();
     this._meshToBatchKey.clear();
+    this._assemblies.clear();
   }
 
   private _scheduleStatsReadback(renderer: WebGPURenderer): void {
