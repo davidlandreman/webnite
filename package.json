@@ -1,0 +1,41 @@
+{
+  "name": "webnite",
+  "version": "0.1.0",
+  "description": "Nanite-equivalent virtualized micro-polygon cluster-DAG geometry extension for Three.js WebGPU",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/lib/index.d.ts",
+      "import": "./dist/lib/webnite.js"
+    },
+    "./preprocess": {
+      "types": "./dist/lib/preprocess/index.d.ts",
+      "import": "./dist/lib/webnite-preprocess.js"
+    }
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "build:lib": "vite build --config vite.lib.config.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "bake": "tsx scripts/bake-assets.ts",
+    "verify:browser": "tsx scripts/verify-browser.ts"
+  },
+  "dependencies": {
+    "meshoptimizer": "^1.0.0",
+    "three": "latest"
+  },
+  "devDependencies": {
+    "@gltf-transform/core": "^4.0.0",
+    "@gltf-transform/extensions": "^4.0.0",
+    "@types/node": "^22.0.0",
+    "@types/three": "latest",
+    "playwright-core": "^1.52.0",
+    "sharp": "^0.34.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0",
+    "vite": "^6.2.0",
+    "vitest": "^3.1.0"
+  }
+}

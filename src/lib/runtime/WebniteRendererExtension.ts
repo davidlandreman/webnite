@@ -1,0 +1,438 @@
+import * as THREE from 'three';
+import { StorageBufferAttribute } from 'three/webgpu';
+import type { WebGPURenderer } from 'three/webgpu';
+import { MAX_CLUSTER_TRIANGLES } from '../types.js';
+import type { VisualizationMode, WebniteStats } from '../types.js';
+import {
+  WebniteBudgetController,
+  errorToBin,
+} from './WebniteBudgetController.js';
+import type { BudgetControllerConfig } from './WebniteBudgetController.js';
+import {
+  WebniteGlobalComputeState,
+  createAssetBatchComputeKernels,
+} from './WebniteComputePipeline.js';
+import type { AssetBatchComputeKernels } from './WebniteComputePipeline.js';
+import type { WebniteGeometry } from './WebniteGeometry.js';
+import { INSTANCE_VEC4_STRIDE, createWebniteMaterial } from './WebniteMaterial.js';
+import type { WebniteMaterialHandle, WebniteMaterialOptions } from './WebniteMaterial.js';
+import type { WebniteMesh } from './WebniteMesh.js';
+
+interface AssetBatch {
+  key: string;
+  geometry: WebniteGeometry;
+  materialOptions: WebniteMaterialOptions;
+  instances: WebniteMesh[];
+  capacity: number;
+  /** Interleaved per instance: 5 vec4s = 20 floats (16 matrix elements + 4 params). */
+  instanceDataArray: Float32Array;
+  instanceBuffer: StorageBufferAttribute;
+  kernels: AssetBatchComputeKernels;
+  materialHandle: WebniteMaterialHandle;
+  proxyGeometry: THREE.BufferGeometry;
+  proxyMesh: THREE.Mesh;
+}
+
+export interface WebniteSystemOptions {
+  /** Budget controller configuration. */
+  budget?: BudgetControllerConfig;
+  /** Enable GPU frustum culling (default true). */
+  frustumCulling?: boolean;
+  /** Enable GPU normal-cone backface cluster culling (default true). */
+  backfaceCulling?: boolean;
+  /** Initial visualization mode (default 'pbr'). */
+  visualizationMode?: VisualizationMode;
+  /** How often (in frames) to schedule non-blocking GPU stats readback (default 8). */
+  statsReadbackInterval?: number;
+}
+
+/**
+ * High-level Three.js WebGPU extension manager for Webnite virtualized geometry.
+ *
+ * Register any number of `WebniteMesh` instances (automatically batched by asset/material
+ * into 1 GPU indirect draw call per unique asset), call `update(renderer, camera)` before
+ * `renderer.render(scene, camera)`, and dynamically adjust complexity budgets or
+ * per-object importance weights at runtime with zero stalls.
+ */
+export class WebniteSystem {
+  public readonly scene: THREE.Scene;
+  public readonly budget: WebniteBudgetController;
+  public frustumCulling: boolean;
+  public backfaceCulling: boolean;
+  /** When true, locks the culling/DAG camera pose so you can fly around and inspect the frozen cut! */
+  public freezeCulling = false;
+  public statsReadbackInterval: number;
+
+  private readonly _globalState: WebniteGlobalComputeState;
+  private readonly _batches = new Map<string, AssetBatch>();
+  private readonly _meshToBatchKey = new Map<WebniteMesh, string>();
+  private _vizMode: VisualizationMode;
+
+  private readonly _frustum = new THREE.Frustum();
+  private readonly _projScreenMatrix = new THREE.Matrix4();
+  private readonly _tmpScale = new THREE.Vector3();
+  private readonly _tmpPos = new THREE.Vector3();
+  private readonly _tmpQuat = new THREE.Quaternion();
+  private readonly _frozenCamPos = new THREE.Vector3();
+  private readonly _frozenFrustumPlanes = Array.from({ length: 6 }, () => new THREE.Vector4());
+  private _frozenProjScale = 800;
+  private _hasFrozenPose = false;
+
+  private _frameCounter = 0;
+  private _readbackInFlight = false;
+  private _stats: WebniteStats;
+
+  constructor(scene: THREE.Scene, options: WebniteSystemOptions = {}) {
+    this.scene = scene;
+    this.budget = new WebniteBudgetController(options.budget);
+    this.frustumCulling = options.frustumCulling ?? true;
+    this.backfaceCulling = options.backfaceCulling ?? true;
+    this._vizMode = options.visualizationMode ?? 'pbr';
+    this.statsReadbackInterval = options.statsReadbackInterval ?? 8;
+
+    this._globalState = new WebniteGlobalComputeState();
+    this._stats = {
+      virtualizedTriangles: 0,
+      totalInstanceClusters: 0,
+      renderedClusters: 0,
+      renderedTriangles: 0,
+      culledFrustum: 0,
+      culledBackface: 0,
+      resolvedErrorThreshold: 1.0,
+      lod0VisibleTriangles: 0,
+      targetTriangleBudget: this.budget.effectiveTriangleBudget,
+      drawCalls: 0,
+    };
+  }
+
+  /** Add a WebniteMesh instance to the scene and virtualized GPU pipeline. */
+  public add(mesh: WebniteMesh): this {
+    if (this._meshToBatchKey.has(mesh)) return this;
+    this.scene.add(mesh);
+
+    const key = mesh.batchKey;
+    const existing = this._batches.get(key);
+
+    if (!existing) {
+      const batch = this._createBatch(key, mesh.geometry, mesh.materialOptions, [mesh], 16);
+      this._batches.set(key, batch);
+    } else if (existing.instances.length < existing.capacity) {
+      existing.instances.push(mesh);
+    } else {
+      // Grow batch capacity cleanly (powers of 2)
+      const nextInstances = [...existing.instances, mesh];
+      const newCap = Math.max(existing.capacity * 2, nextInstances.length);
+      this._destroyBatch(existing);
+      const grown = this._createBatch(
+        key,
+        existing.geometry,
+        existing.materialOptions,
+        nextInstances,
+        newCap
+      );
+      this._batches.set(key, grown);
+    }
+
+    this._meshToBatchKey.set(mesh, key);
+    return this;
+  }
+
+  /** Add multiple WebniteMesh instances at once (avoids incremental batch reallocations). */
+  public addMany(meshes: WebniteMesh[]): this {
+    const grouped = new Map<string, WebniteMesh[]>();
+    for (const m of meshes) {
+      if (this._meshToBatchKey.has(m)) continue;
+      this.scene.add(m);
+      let list = grouped.get(m.batchKey);
+      if (!list) {
+        list = [];
+        grouped.set(m.batchKey, list);
+      }
+      list.push(m);
+    }
+
+    for (const [key, list] of grouped) {
+      const existing = this._batches.get(key);
+      if (!existing) {
+        const cap = Math.max(16, 1 << Math.ceil(Math.log2(list.length)));
+        const batch = this._createBatch(key, list[0].geometry, list[0].materialOptions, list, cap);
+        this._batches.set(key, batch);
+      } else {
+        const combined = [...existing.instances, ...list];
+        if (combined.length <= existing.capacity) {
+          existing.instances = combined;
+        } else {
+          const cap = Math.max(existing.capacity * 2, 1 << Math.ceil(Math.log2(combined.length)));
+          this._destroyBatch(existing);
+          const grown = this._createBatch(
+            key,
+            existing.geometry,
+            existing.materialOptions,
+            combined,
+            cap
+          );
+          this._batches.set(key, grown);
+        }
+      }
+      for (const m of list) {
+        this._meshToBatchKey.set(m, key);
+      }
+    }
+
+    return this;
+  }
+
+  /** Remove a WebniteMesh instance from the virtualized pipeline. */
+  public remove(mesh: WebniteMesh): this {
+    const key = this._meshToBatchKey.get(mesh);
+    if (!key) return this;
+    this.scene.remove(mesh);
+    this._meshToBatchKey.delete(mesh);
+
+    const batch = this._batches.get(key);
+    if (batch) {
+      batch.instances = batch.instances.filter((m) => m !== mesh);
+      if (batch.instances.length === 0) {
+        this._destroyBatch(batch);
+        this._batches.delete(key);
+      }
+    }
+    return this;
+  }
+
+  /** Switch visualization / debug shading mode across all Webnite meshes instantaneously. */
+  public setVisualizationMode(mode: VisualizationMode): void {
+    this._vizMode = mode;
+    for (const batch of this._batches.values()) {
+      batch.materialHandle.setVisualizationMode(mode);
+    }
+  }
+
+  public getVisualizationMode(): VisualizationMode {
+    return this._vizMode;
+  }
+
+  /** Latest GPU-verified telemetry snapshot. */
+  public getStats(): Readonly<WebniteStats> {
+    return this._stats;
+  }
+
+  /**
+   * Run the GPU culling, exact complexity budget solver, and crack-free DAG cut
+   * compaction compute passes for the current frame. Call immediately before
+   * `renderer.render(scene, camera)`.
+   */
+  public update(renderer: WebGPURenderer, camera: THREE.PerspectiveCamera): void {
+    if (this._batches.size === 0) return;
+
+    // 1. Update camera frustum planes & projection scale (unless frozen for debug inspection)
+    camera.updateMatrixWorld();
+    const renderSize = new THREE.Vector2();
+    renderer.getSize(renderSize);
+    const viewportHeight = Math.max(1, renderSize.y * renderer.getPixelRatio());
+    // projectionMatrix.elements[5] == 1 / tan(fovY / 2)
+    const projScale = camera.projectionMatrix.elements[5] * viewportHeight * 0.5;
+
+    if (!this.freezeCulling || !this._hasFrozenPose) {
+      camera.getWorldPosition(this._frozenCamPos);
+      this._projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+      this._frustum.setFromProjectionMatrix(this._projScreenMatrix);
+      for (let i = 0; i < 6; i++) {
+        const pl = this._frustum.planes[i];
+        this._frozenFrustumPlanes[i].set(pl.normal.x, pl.normal.y, pl.normal.z, pl.constant);
+      }
+      this._frozenProjScale = projScale;
+      this._hasFrozenPose = true;
+    }
+
+    this._globalState.uCameraPos.value.copy(this._frozenCamPos);
+    this._globalState.uProjScale.value = this._frozenProjScale;
+    for (let i = 0; i < 6; i++) {
+      this._globalState.uFrustumPlanes[i].value.copy(this._frozenFrustumPlanes[i]);
+    }
+
+    // 2. Sync complexity budget & culling uniforms
+    const effectiveBudget = this.budget.effectiveTriangleBudget;
+    this._globalState.uTriangleBudget.value = effectiveBudget;
+    this._globalState.uMinErrorBin.value = errorToBin(this.budget.minErrorPixels);
+    this._globalState.uBudgetMode.value = this.budget.mode === 'fixed-error' ? 1 : 0;
+    this._globalState.uFixedErrorPx.value = this.budget.fixedErrorPixels;
+    this._globalState.uEnableFrustumCull.value = this.frustumCulling ? 1 : 0;
+    this._globalState.uEnableBackfaceCull.value = this.backfaceCulling ? 1 : 0;
+
+    // 3. Sync instance transforms & importance weights to GPU storage buffers
+    let totalVirtualizedTris = 0;
+    let totalInstanceClusters = 0;
+
+    const resetPasses: any[] = [this._globalState.resetGlobalCompute];
+    const histPasses: any[] = [];
+    const selectPasses: any[] = [];
+
+    for (const batch of this._batches.values()) {
+      const count = batch.instances.length;
+      const dataArr = batch.instanceDataArray;
+      const floatStride = INSTANCE_VEC4_STRIDE * 4; // 20 floats per instance
+
+      for (let i = 0; i < count; i++) {
+        const inst = batch.instances[i];
+        inst.updateWorldMatrix(true, false);
+        const e = inst.matrixWorld.elements;
+        const base = i * floatStride;
+        dataArr.set(e, base);
+
+        inst.matrixWorld.decompose(this._tmpPos, this._tmpQuat, this._tmpScale);
+        const maxScale = Math.max(
+          Math.abs(this._tmpScale.x),
+          Math.abs(this._tmpScale.y),
+          Math.abs(this._tmpScale.z),
+          1e-5
+        );
+
+        const isVis = inst.visible ? 1.0 : 0.0;
+        dataArr[base + 16] = maxScale;
+        dataArr[base + 17] = Math.max(0.01, inst.importance);
+        dataArr[base + 18] = isVis;
+        dataArr[base + 19] = i;
+
+        if (inst.visible) {
+          totalVirtualizedTris += batch.geometry.lod0TriangleCount;
+          totalInstanceClusters += batch.geometry.clusterCount;
+        }
+      }
+
+      batch.instanceBuffer.needsUpdate = true;
+      batch.kernels.uActiveWorkItems.value = count * batch.geometry.clusterCount;
+
+      resetPasses.push(batch.kernels.resetBatchCompute);
+      histPasses.push(batch.kernels.histogramPassCompute);
+      selectPasses.push(batch.kernels.selectPassCompute);
+    }
+
+    this._stats.virtualizedTriangles = totalVirtualizedTris;
+    this._stats.totalInstanceClusters = totalInstanceClusters;
+    this._stats.targetTriangleBudget = effectiveBudget;
+    this._stats.drawCalls = this._batches.size;
+
+    // 4. Encode all 3 compute phases synchronously into the GPU command stream!
+    renderer.compute([
+      ...resetPasses,
+      ...histPasses,
+      this._globalState.solveBudgetCompute,
+      ...selectPasses,
+    ]);
+
+    // 5. Periodic non-blocking async telemetry readback for HUD & benchmark harness
+    this._frameCounter++;
+    if (
+      !this._readbackInFlight &&
+      this.statsReadbackInterval > 0 &&
+      this._frameCounter % this.statsReadbackInterval === 0
+    ) {
+      this._scheduleStatsReadback(renderer);
+    }
+  }
+
+  /** Force an immediate awaited GPU telemetry readback (ideal for automated benchmark tests). */
+  public async readbackStatsAsync(renderer: WebGPURenderer): Promise<Readonly<WebniteStats>> {
+    const [statsBuf, resFloatBuf, resUintBuf] = await Promise.all([
+      renderer.getArrayBufferAsync(this._globalState.globalStatsBuffer),
+      renderer.getArrayBufferAsync(this._globalState.budgetResultFloatBuffer),
+      renderer.getArrayBufferAsync(this._globalState.budgetResultUintBuffer),
+    ]);
+
+    const statsU32 = new Uint32Array(statsBuf);
+    const resF32 = new Float32Array(resFloatBuf);
+    const resU32 = new Uint32Array(resUintBuf);
+
+    this._stats.renderedClusters = statsU32[0];
+    this._stats.renderedTriangles = statsU32[1];
+    this._stats.culledFrustum = statsU32[2];
+    this._stats.culledBackface = statsU32[3];
+    this._stats.resolvedErrorThreshold = resF32[0];
+    this._stats.lod0VisibleTriangles = resU32[2];
+
+    return this._stats;
+  }
+
+  /** Cleanly dispose all proxy draw meshes and materials. */
+  public dispose(): void {
+    for (const batch of this._batches.values()) {
+      this._destroyBatch(batch);
+    }
+    this._batches.clear();
+    this._meshToBatchKey.clear();
+  }
+
+  private _scheduleStatsReadback(renderer: WebGPURenderer): void {
+    this._readbackInFlight = true;
+    this.readbackStatsAsync(renderer)
+      .catch(() => {
+        // Ignore transient readback cancellations on resize/disposal
+      })
+      .finally(() => {
+        this._readbackInFlight = false;
+      });
+  }
+
+  private _createBatch(
+    key: string,
+    geometry: WebniteGeometry,
+    materialOptions: WebniteMaterialOptions,
+    instances: WebniteMesh[],
+    capacity: number
+  ): AssetBatch {
+    const instanceDataArray = new Float32Array(capacity * INSTANCE_VEC4_STRIDE * 4);
+    const instanceBuffer = new StorageBufferAttribute(instanceDataArray, 4);
+
+    const kernels = createAssetBatchComputeKernels(
+      this._globalState,
+      geometry,
+      instanceBuffer,
+      capacity
+    );
+
+    const materialHandle = createWebniteMaterial(
+      geometry,
+      kernels.visibleClustersBuffer,
+      instanceBuffer,
+      kernels.maxVisibleClusters,
+      capacity,
+      materialOptions
+    );
+    materialHandle.setVisualizationMode(this._vizMode);
+
+    // Single proxy BufferGeometry driven completely by GPU indirect draw + vertex pulling
+    const proxyGeometry = new THREE.BufferGeometry();
+    proxyGeometry.setDrawRange(0, MAX_CLUSTER_TRIANGLES * 3);
+    proxyGeometry.setIndirect(kernels.indirectDrawBuffer);
+
+    const proxyMesh = new THREE.Mesh(proxyGeometry, materialHandle.material);
+    proxyMesh.name = `WebniteBatch[${key}]`;
+    proxyMesh.frustumCulled = false; // GPU compute handles exact per-cluster frustum culling
+    proxyMesh.matrixAutoUpdate = false;
+    proxyMesh.matrix.identity();
+    proxyMesh.matrixWorld.identity();
+
+    this.scene.add(proxyMesh);
+
+    return {
+      key,
+      geometry,
+      materialOptions,
+      instances,
+      capacity,
+      instanceDataArray,
+      instanceBuffer,
+      kernels,
+      materialHandle,
+      proxyGeometry,
+      proxyMesh,
+    };
+  }
+
+  private _destroyBatch(batch: AssetBatch): void {
+    this.scene.remove(batch.proxyMesh);
+    batch.proxyGeometry.dispose();
+    batch.materialHandle.material.dispose();
+  }
+}

@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Webnite — Three.js WebGPU Virtualized Micro-Polygon Geometry</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><polygon points='16,2 30,28 2,28' fill='%2338bdf8'/></svg>" />
+    <link rel="stylesheet" href="/src/demo/styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <div id="loading-overlay">
+        <div class="loader-card">
+          <div class="loader-title">WEBNITE</div>
+          <div class="loader-sub">Three.js WebGPU Virtualized Cluster-DAG Engine</div>
+          <div class="loader-bar-track">
+            <div id="loading-bar" class="loader-bar-fill"></div>
+          </div>
+          <div id="loading-status" class="loader-status">Initializing WebGPU...</div>
+        </div>
+      </div>
+
+      <!-- Telemetry HUD (Top Left) -->
+      <aside id="hud-telemetry" class="hud-panel hidden">
+        <div class="hud-header">
+          <div class="brand">
+            <span class="brand-name">WEBNITE</span>
+            <span id="backend-badge" class="badge badge-webgpu">WebGPU</span>
+          </div>
+          <span class="subtitle">Nanite-Style Cluster DAG</span>
+        </div>
+
+        <div class="fps-row">
+          <div class="fps-value" id="stat-fps">--</div>
+          <div class="fps-meta">
+            <span class="fps-label">FPS</span>
+            <span id="stat-frametime" class="frame-ms">-- ms</span>
+          </div>
+        </div>
+
+        <div class="budget-meter">
+          <div class="budget-meter-labels">
+            <span>Rendered vs Budget</span>
+            <span id="stat-budget-pct">--%</span>
+          </div>
+          <div class="budget-bar-track">
+            <div id="budget-bar-fill" class="budget-bar-fill"></div>
+          </div>
+        </div>
+
+        <div class="stats-grid">
+          <div class="stat-item">
+            <span class="stat-label">Virtualized Scene</span>
+            <span class="stat-val accent" id="stat-virtual-tris">--</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">Rendered Tris</span>
+            <span class="stat-val" id="stat-rendered-tris">--</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">Reduction Ratio</span>
+            <span class="stat-val good" id="stat-reduction">--</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">GPU Pixel Error</span>
+            <span class="stat-val" id="stat-error-px">--</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">Active Clusters</span>
+            <span class="stat-val" id="stat-clusters">--</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">Draw Calls</span>
+            <span class="stat-val good" id="stat-drawcalls">--</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">Frustum Culled</span>
+            <span class="stat-val" id="stat-culled-frustum">--</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">Backface Culled</span>
+            <span class="stat-val" id="stat-culled-backface">--</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Controls Panel (Top Right) -->
+      <aside id="hud-controls" class="hud-panel hidden">
+        <div class="panel-section">
+          <div class="section-title">Dynamic Complexity Budget</div>
+
+          <div class="control-row">
+            <label for="ctrl-budget-mode">Mode</label>
+            <select id="ctrl-budget-mode">
+              <option value="triangle-budget" selected>Exact Triangle Budget</option>
+              <option value="adaptive-fps">Adaptive Target FPS</option>
+              <option value="fixed-error">Fixed Pixel Error</option>
+            </select>
+          </div>
+
+          <div class="control-slider" id="row-tri-budget">
+            <div class="slider-header">
+              <label for="ctrl-tri-budget">Triangle Budget</label>
+              <span id="val-tri-budget">250k</span>
+            </div>
+            <input id="ctrl-tri-budget" type="range" min="25000" max="1200000" step="5000" value="250000" />
+          </div>
+
+          <div class="control-slider hidden" id="row-target-fps">
+            <div class="slider-header">
+              <label for="ctrl-target-fps">Target FPS</label>
+              <span id="val-target-fps">60 FPS</span>
+            </div>
+            <input id="ctrl-target-fps" type="range" min="30" max="120" step="5" value="60" />
+          </div>
+
+          <div class="control-slider hidden" id="row-fixed-error">
+            <div class="slider-header">
+              <label for="ctrl-fixed-error">Error Threshold</label>
+              <span id="val-fixed-error">1.00 px</span>
+            </div>
+            <input id="ctrl-fixed-error" type="range" min="0.25" max="16.0" step="0.25" value="1.0" />
+          </div>
+
+          <div class="control-slider">
+            <div class="slider-header">
+              <label for="ctrl-hero-importance">Hero Bust Priority</label>
+              <span id="val-hero-importance">3.0x</span>
+            </div>
+            <input id="ctrl-hero-importance" type="range" min="0.25" max="6.0" step="0.25" value="3.0" />
+          </div>
+        </div>
+
+        <div class="panel-section">
+          <div class="section-title">Visualization</div>
+          <div class="viz-grid" id="ctrl-viz-buttons">
+            <button data-viz="pbr" class="active">PBR Megascan</button>
+            <button data-viz="clusters">Clusters</button>
+            <button data-viz="lod-level">LOD Heatmap</button>
+            <button data-viz="triangles">Triangles</button>
+            <button data-viz="normals">Normals</button>
+            <button data-viz="error-heatmap">Overlay</button>
+          </div>
+        </div>
+
+        <div class="panel-section">
+          <div class="section-title">Camera & Scene</div>
+          <div class="preset-grid" id="ctrl-camera-presets">
+            <button data-cam="sanctuary" class="active">Hero Sanctuary</button>
+            <button data-cam="closeup">Bust & Rock Detail</button>
+            <button data-cam="cliff">Cliff Micro-Mesh</button>
+            <button data-cam="overview">Canyon Overview</button>
+          </div>
+
+          <div class="control-row" style="margin-top: 8px">
+            <label for="ctrl-scene-scale">Scene Density</label>
+            <select id="ctrl-scene-scale">
+              <option value="sanctuary" selected>Sanctuary (~10M tris)</option>
+              <option value="stress">Canyon Stress (~22M tris)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="panel-section">
+          <div class="section-title">GPU Culling & Harness</div>
+          <div class="checkbox-row">
+            <label><input type="checkbox" id="ctrl-frustum" checked /> Frustum Cull</label>
+            <label><input type="checkbox" id="ctrl-backface" checked /> Cone Cull</label>
+            <label><input type="checkbox" id="ctrl-freeze" /> Freeze Cut</label>
+          </div>
+          <button id="btn-run-benchmark" class="primary-btn">Run Automated Test Harness</button>
+        </div>
+      </aside>
+
+      <!-- Benchmark Report Modal -->
+      <div id="benchmark-modal" class="modal hidden">
+        <div class="modal-card">
+          <div class="modal-header">
+            <span>Webnite Automated Test Harness Results</span>
+            <button id="btn-close-benchmark" class="close-btn">&times;</button>
+          </div>
+          <div id="benchmark-output" class="benchmark-output">Running...</div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/demo/main.ts"></script>
+  </body>
+</html>

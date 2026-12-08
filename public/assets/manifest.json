@@ -1,0 +1,487 @@
+{
+  "namaqualand_cliff_02": {
+    "id": "namaqualand_cliff_02",
+    "label": "Namaqualand Desert Cliff",
+    "wniteUrl": "/assets/meshes/namaqualand_cliff_02.wnite",
+    "textures": {
+      "armMap": "/assets/textures/namaqualand_cliff_02/namaqualand_cliff_02_arm_2k.jpg",
+      "map": "/assets/textures/namaqualand_cliff_02/namaqualand_cliff_02_diff_2k.jpg",
+      "normalMap": "/assets/textures/namaqualand_cliff_02/namaqualand_cliff_02_nor_gl_2k.jpg"
+    },
+    "nativeTriangles": 194080,
+    "lod0Triangles": 194080,
+    "totalClusterTriangles": 388445,
+    "clusterCount": 3273,
+    "levelCount": 14,
+    "vertexCount": 105256,
+    "bounds": {
+      "cx": 0,
+      "cy": 3.5919106006622314,
+      "cz": 0,
+      "radius": 10.522086229493613
+    },
+    "fileBytes": 10027900,
+    "levelStats": [
+      {
+        "level": 0,
+        "clusterCount": 1528,
+        "triangleCount": 194080,
+        "minError": 0,
+        "maxError": 0
+      },
+      {
+        "level": 1,
+        "clusterCount": 823,
+        "triangleCount": 96983,
+        "minError": 0.00950526911765337,
+        "maxError": 0.024794891476631165
+      },
+      {
+        "level": 2,
+        "clusterCount": 445,
+        "triangleCount": 48438,
+        "minError": 0.030276820994913578,
+        "maxError": 0.06792192533612251
+      },
+      {
+        "level": 3,
+        "clusterCount": 234,
+        "triangleCount": 24175,
+        "minError": 0.06978897377848625,
+        "maxError": 0.15428766794502735
+      },
+      {
+        "level": 4,
+        "clusterCount": 117,
+        "triangleCount": 12065,
+        "minError": 0.11973387189209461,
+        "maxError": 0.2211961466819048
+      },
+      {
+        "level": 5,
+        "clusterCount": 59,
+        "triangleCount": 6040,
+        "minError": 0.23018948547542095,
+        "maxError": 0.8129061087965965
+      },
+      {
+        "level": 6,
+        "clusterCount": 29,
+        "triangleCount": 3013,
+        "minError": 0.39846715703606606,
+        "maxError": 1.068192694336176
+      },
+      {
+        "level": 7,
+        "clusterCount": 15,
+        "triangleCount": 1504,
+        "minError": 0.6753613688051701,
+        "maxError": 1.4544639326632023
+      },
+      {
+        "level": 8,
+        "clusterCount": 9,
+        "triangleCount": 822,
+        "minError": 1.8236410059034824,
+        "maxError": 3.3451482988893986
+      },
+      {
+        "level": 9,
+        "clusterCount": 6,
+        "triangleCount": 648,
+        "minError": 6.055396292358637,
+        "maxError": 6.055396292358637
+      },
+      {
+        "level": 10,
+        "clusterCount": 3,
+        "triangleCount": 323,
+        "minError": 6.367313388735056,
+        "maxError": 6.367313388735056
+      },
+      {
+        "level": 11,
+        "clusterCount": 2,
+        "triangleCount": 157,
+        "minError": 7.260206703096628,
+        "maxError": 7.260206703096628
+      },
+      {
+        "level": 12,
+        "clusterCount": 2,
+        "triangleCount": 132,
+        "minError": 8.145762149244547,
+        "maxError": 8.145762149244547
+      },
+      {
+        "level": 13,
+        "clusterCount": 1,
+        "triangleCount": 65,
+        "minError": 9.118003908544779,
+        "maxError": 9.118003908544779
+      }
+    ]
+  },
+  "namaqualand_boulder_02": {
+    "id": "namaqualand_boulder_02",
+    "label": "Namaqualand Karoo Boulder",
+    "wniteUrl": "/assets/meshes/namaqualand_boulder_02.wnite",
+    "textures": {
+      "armMap": "/assets/textures/namaqualand_boulder_02/namaqualand_boulder_02_arm_2k.jpg",
+      "map": "/assets/textures/namaqualand_boulder_02/namaqualand_boulder_02_diff_2k.jpg",
+      "normalMap": "/assets/textures/namaqualand_boulder_02/namaqualand_boulder_02_nor_gl_2k.jpg"
+    },
+    "nativeTriangles": 97964,
+    "lod0Triangles": 391856,
+    "totalClusterTriangles": 783105,
+    "clusterCount": 6537,
+    "levelCount": 14,
+    "vertexCount": 204755,
+    "bounds": {
+      "cx": -0.00012928247451782227,
+      "cy": 0.4412598236085614,
+      "cz": -0.00011026859283447266,
+      "radius": 1.3619418253168059
+    },
+    "fileBytes": 19853116,
+    "levelStats": [
+      {
+        "level": 0,
+        "clusterCount": 3081,
+        "triangleCount": 391856,
+        "minError": 0,
+        "maxError": 0
+      },
+      {
+        "level": 1,
+        "clusterCount": 1665,
+        "triangleCount": 195856,
+        "minError": 0.0015037691919133067,
+        "maxError": 0.005796264391392469
+      },
+      {
+        "level": 2,
+        "clusterCount": 876,
+        "triangleCount": 97828,
+        "minError": 0.003917473368346691,
+        "maxError": 0.01104105357080698
+      },
+      {
+        "level": 3,
+        "clusterCount": 454,
+        "triangleCount": 48837,
+        "minError": 0.008827820071019232,
+        "maxError": 0.018264272715896368
+      },
+      {
+        "level": 4,
+        "clusterCount": 230,
+        "triangleCount": 24381,
+        "minError": 0.015865219989791512,
+        "maxError": 0.029535792768001556
+      },
+      {
+        "level": 5,
+        "clusterCount": 114,
+        "triangleCount": 12164,
+        "minError": 0.027905722614377737,
+        "maxError": 0.04489827435463667
+      },
+      {
+        "level": 6,
+        "clusterCount": 58,
+        "triangleCount": 6071,
+        "minError": 0.05292838253080845,
+        "maxError": 0.07791975466534495
+      },
+      {
+        "level": 7,
+        "clusterCount": 28,
+        "triangleCount": 3043,
+        "minError": 0.08371163322590292,
+        "maxError": 0.317328083794564
+      },
+      {
+        "level": 8,
+        "clusterCount": 16,
+        "triangleCount": 1520,
+        "minError": 0.1277008296456188,
+        "maxError": 0.3567759389989078
+      },
+      {
+        "level": 9,
+        "clusterCount": 7,
+        "triangleCount": 760,
+        "minError": 0.41230670688673854,
+        "maxError": 0.4585944558493793
+      },
+      {
+        "level": 10,
+        "clusterCount": 3,
+        "triangleCount": 379,
+        "minError": 0.6301653380505741,
+        "maxError": 0.6301653380505741
+      },
+      {
+        "level": 11,
+        "clusterCount": 2,
+        "triangleCount": 186,
+        "minError": 0.8829529280774295,
+        "maxError": 0.8829529280774295
+      },
+      {
+        "level": 12,
+        "clusterCount": 2,
+        "triangleCount": 150,
+        "minError": 1.321976005565375,
+        "maxError": 1.321976005565375
+      },
+      {
+        "level": 13,
+        "clusterCount": 1,
+        "triangleCount": 74,
+        "minError": 1.4051425750367343,
+        "maxError": 1.4051425750367343
+      }
+    ]
+  },
+  "boulder_01": {
+    "id": "boulder_01",
+    "label": "Weathered Lichen Boulder",
+    "wniteUrl": "/assets/meshes/boulder_01.wnite",
+    "textures": {
+      "armMap": "/assets/textures/boulder_01/boulder_01_arm_2k.jpg",
+      "map": "/assets/textures/boulder_01/boulder_01_diff_2k.jpg",
+      "normalMap": "/assets/textures/boulder_01/boulder_01_nor_gl_2k.jpg"
+    },
+    "nativeTriangles": 66122,
+    "lod0Triangles": 264488,
+    "totalClusterTriangles": 628878,
+    "clusterCount": 5479,
+    "levelCount": 16,
+    "vertexCount": 223614,
+    "bounds": {
+      "cx": 0,
+      "cy": 0.5019150972366333,
+      "cz": 0,
+      "radius": 1.025565561979479
+    },
+    "fileBytes": 18806056,
+    "levelStats": [
+      {
+        "level": 0,
+        "clusterCount": 2102,
+        "triangleCount": 264488,
+        "minError": 0,
+        "maxError": 0
+      },
+      {
+        "level": 1,
+        "clusterCount": 1202,
+        "triangleCount": 132194,
+        "minError": 0.0015924485633149743,
+        "maxError": 0.007281613536179066
+      },
+      {
+        "level": 2,
+        "clusterCount": 661,
+        "triangleCount": 69944,
+        "minError": 0.00674676860217005,
+        "maxError": 0.024960112757980824
+      },
+      {
+        "level": 3,
+        "clusterCount": 489,
+        "triangleCount": 52638,
+        "minError": 0.016381207620725036,
+        "maxError": 0.056847645435482264
+      },
+      {
+        "level": 4,
+        "clusterCount": 317,
+        "triangleCount": 33278,
+        "minError": 0.026029701810330153,
+        "maxError": 0.089334259275347
+      },
+      {
+        "level": 5,
+        "clusterCount": 221,
+        "triangleCount": 23746,
+        "minError": 0.0544904307462275,
+        "maxError": 0.12453059339895844
+      },
+      {
+        "level": 6,
+        "clusterCount": 147,
+        "triangleCount": 15776,
+        "minError": 0.08512505213730037,
+        "maxError": 0.208567860070616
+      },
+      {
+        "level": 7,
+        "clusterCount": 107,
+        "triangleCount": 11480,
+        "minError": 0.16620945231989026,
+        "maxError": 0.29376485431566834
+      },
+      {
+        "level": 8,
+        "clusterCount": 78,
+        "triangleCount": 8343,
+        "minError": 0.23824260430410504,
+        "maxError": 0.3402420864440501
+      },
+      {
+        "level": 9,
+        "clusterCount": 53,
+        "triangleCount": 5692,
+        "minError": 0.32594896433874965,
+        "maxError": 0.45474653551355004
+      },
+      {
+        "level": 10,
+        "clusterCount": 37,
+        "triangleCount": 4039,
+        "minError": 0.45745190838351846,
+        "maxError": 0.6274635107256472
+      },
+      {
+        "level": 11,
+        "clusterCount": 26,
+        "triangleCount": 2779,
+        "minError": 0.5784731418825686,
+        "maxError": 0.7627659351564944
+      },
+      {
+        "level": 12,
+        "clusterCount": 19,
+        "triangleCount": 2259,
+        "minError": 0.8496652157045901,
+        "maxError": 0.9370060623623431
+      },
+      {
+        "level": 13,
+        "clusterCount": 10,
+        "triangleCount": 1128,
+        "minError": 1.017019195947796,
+        "maxError": 1.1635394752956927
+      },
+      {
+        "level": 14,
+        "clusterCount": 6,
+        "triangleCount": 634,
+        "minError": 1.3267484665848315,
+        "maxError": 1.4678673804737628
+      },
+      {
+        "level": 15,
+        "clusterCount": 4,
+        "triangleCount": 460,
+        "minError": 1.7516276598908007,
+        "maxError": 1.7516276598908007
+      }
+    ]
+  },
+  "marble_bust_01": {
+    "id": "marble_bust_01",
+    "label": "Classical Marble Bust",
+    "wniteUrl": "/assets/meshes/marble_bust_01.wnite",
+    "textures": {
+      "map": "/assets/textures/marble_bust_01/marble_bust_01_diff_2k.jpg",
+      "normalMap": "/assets/textures/marble_bust_01/marble_bust_01_nor_gl_2k.jpg",
+      "roughnessMap": "/assets/textures/marble_bust_01/marble_bust_01_rough_2k.jpg"
+    },
+    "nativeTriangles": 17456,
+    "lod0Triangles": 69824,
+    "totalClusterTriangles": 139460,
+    "clusterCount": 1161,
+    "levelCount": 11,
+    "vertexCount": 36933,
+    "bounds": {
+      "cx": 0,
+      "cy": 1.100000023841858,
+      "cz": 0,
+      "radius": 1.1815924184746434
+    },
+    "fileBytes": 3557824,
+    "levelStats": [
+      {
+        "level": 0,
+        "clusterCount": 549,
+        "triangleCount": 69824,
+        "minError": 0,
+        "maxError": 0
+      },
+      {
+        "level": 1,
+        "clusterCount": 298,
+        "triangleCount": 34902,
+        "minError": 0.0011807081755250692,
+        "maxError": 0.009547678753733635
+      },
+      {
+        "level": 2,
+        "clusterCount": 153,
+        "triangleCount": 17428,
+        "minError": 0.004475471214391291,
+        "maxError": 0.02043843176215887
+      },
+      {
+        "level": 3,
+        "clusterCount": 80,
+        "triangleCount": 8704,
+        "minError": 0.012383932247757912,
+        "maxError": 0.03688913118094206
+      },
+      {
+        "level": 4,
+        "clusterCount": 40,
+        "triangleCount": 4346,
+        "minError": 0.039106038864701986,
+        "maxError": 0.05769513640552759
+      },
+      {
+        "level": 5,
+        "clusterCount": 20,
+        "triangleCount": 2168,
+        "minError": 0.06304512126371264,
+        "maxError": 0.08448743727058172
+      },
+      {
+        "level": 6,
+        "clusterCount": 10,
+        "triangleCount": 1082,
+        "minError": 0.11007654946297407,
+        "maxError": 0.12779014091938734
+      },
+      {
+        "level": 7,
+        "clusterCount": 5,
+        "triangleCount": 540,
+        "minError": 0.16410820838063955,
+        "maxError": 0.1799712097272277
+      },
+      {
+        "level": 8,
+        "clusterCount": 3,
+        "triangleCount": 270,
+        "minError": 0.2558315461501479,
+        "maxError": 0.2558315461501479
+      },
+      {
+        "level": 9,
+        "clusterCount": 2,
+        "triangleCount": 134,
+        "minError": 0.3887516474351287,
+        "maxError": 0.3887516474351287
+      },
+      {
+        "level": 10,
+        "clusterCount": 1,
+        "triangleCount": 62,
+        "minError": 0.7853605663403869,
+        "maxError": 0.7853605663403869
+      }
+    ]
+  }
+}
