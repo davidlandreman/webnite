@@ -10,15 +10,16 @@ Instead of switching monolithic LOD meshes, Webnite preprocesses high-polygon me
 
 - **Crack-Free Cluster DAG Preprocessor (`webnite/preprocess`)**:
   - Partitions high-poly geometry into tight spatial/topological clusters (≤128 triangles) via `meshoptimizer` WASM.
-  - Builds a multi-level bottom-up DAG by grouping adjacent clusters along heavy shared canonical edges, locking inter-group boundary vertices (welded across UV seams), simplifying with attribute-preserving QEM (normals + UVs), and enforcing **strictly monotonic cumulative errors and nested bounding spheres**.
+  - Builds a multi-level bottom-up DAG by grouping 8 adjacent clusters along heavy shared canonical edges, snapping UV-seam duplicates to canonical coordinates, locking inter-group boundary vertices, simplifying with balanced attribute-preserving QEM (normals + UVs), and enforcing **strictly monotonic cumulative errors and nested bounding spheres**.
   - Packs geometry and cluster metadata into a compact, 4-byte-aligned binary `.wnite` format.
-  - Optional displacement-map micro-tessellation utility for baking scanned displacement relief directly into micro-polygon geometry.
+  - Includes a displacement-map micro-tessellation utility for baking scanned displacement relief directly into micro-polygon geometry.
 - **Zero-Lag GPU Complexity Budget Solver (`WebniteComputePipeline`)**:
   - **Pass 1 (Cull & Histogram)**: Evaluates every `(instance, cluster)` pair in WebGPU compute — 6-plane frustum culling, conservative normal-cone backface cluster culling, and screen-space projected pixel error weighted by per-object `importance` — into a 128-bin logarithmic difference-array histogram.
   - **Pass 2 (Exact Prefix-Sum Solver)**: Solves the exact tightest pixel-error bin whose total rendered triangle count fits within `triangleBudget` on the GPU in the same frame (zero frame lag, zero CPU readback stalls).
   - **Pass 3 (Crack-Free DAG Cut & Indirect Compaction)**: Selects clusters matching the solved integer cut bin and atomically compacts visible `(clusterId, instanceId)` pairs directly into an `IndirectStorageBufferAttribute`.
+  - Every compute and vertex stage uses ≤6 storage buffers (comfortably within WebGPU's 8-storage-buffer-per-stage default limit).
 - **TSL Vertex-Pulling PBR Material (`WebniteMaterial`)**:
-  - Renders all instances of an asset in **1 GPU `drawIndirect` call** using Three.js `MeshStandardNodeMaterial` with full PBR textures (2K Diffuse, OpenGL tangent-space Normal map via pulled TBN, ARM/Roughness/AO, HDRI IBL).
+  - Renders all instances of an asset in **1 GPU `drawIndirect` call** using Three.js `MeshStandardNodeMaterial` with full PBR textures (Diffuse, OpenGL/DirectX tangent-space Normal map via pulled TBN with automatic `normalMap.flipY` handling, ARM/Roughness/AO, HDRI IBL).
   - Real-time Nanite inspection modes: **PBR Megascan**, **Clusters**, **LOD Heatmap**, **Micro-Triangles Wireframe**, **World Normals**, and **Cluster Overlay**.
 - **Dynamic Runtime Budget Modes (`WebniteBudgetController`)**:
   - `triangle-budget`: Exact global triangle budget solved every frame on GPU.
@@ -32,15 +33,15 @@ Instead of switching monolithic LOD meshes, Webnite preprocesses high-polygon me
 
 Tested on the included **Valley of Webnite** showcase built from four CC0 Poly Haven photogrammetry megascans (`namaqualand_cliff_02`, `namaqualand_boulder_02`, `boulder_01`, `marble_bust_01`) with 2K PBR textures and HDRI lighting:
 
-| Test Case | Virtualized Tris | Target Budget | Rendered Tris | Active Clusters | Draw Calls | Avg FPS |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Sanctuary — Tight 60k Budget | 10.49M | 60,000 | 59,842 | 634 | 4 indirect | 60.0 |
-| Sanctuary — Balanced 200k Budget | 10.49M | 200,000 | 189,471 | 2,041 | 4 indirect | 60.1 |
-| Sanctuary — High 500k Budget | 10.49M | 500,000 | 497,777 | 5,199 | 4 indirect | 59.9 |
-| Hero Close-Up — 250k Budget | 10.49M | 250,000 | 246,924 | 2,591 | 4 indirect | 60.0 |
-| Cliff Micro-Detail — 250k Budget | 10.49M | 250,000 | 243,402 | 2,487 | 4 indirect | 60.1 |
-| Canyon Overview — 180k Budget | 10.49M | 180,000 | 175,770 | 1,903 | 4 indirect | 59.8 |
-| **Canyon Stress (~24M tris)** | **23.91M** | **250,000** | **239,531** | **2,577** | **4 indirect** | **59.9** |
+| Test Case | Virtualized Tris | Target Budget | Rendered Tris | Resolved Error | Active Clusters | Draw Calls | Avg FPS |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sanctuary — Tight 60k Budget | 10.49M | 60,000 | 59,707 | 65.85 px | 571 | 4 indirect | 60.0 |
+| Sanctuary — Balanced 200k Budget | 10.49M | 200,000 | 194,110 | 17.13 px | 1,818 | 4 indirect | 60.0 |
+| Sanctuary — High 500k Budget | 10.49M | 500,000 | 494,711 | 5.83 px | 4,671 | 4 indirect | 60.0 |
+| Hero Close-Up — 250k Budget | 10.49M | 250,000 | 244,927 | 11.96 px | 2,304 | 4 indirect | 60.2 |
+| Cliff Micro-Detail — 250k Budget | 10.49M | 250,000 | 242,577 | 5.33 px | 2,292 | 4 indirect | 60.0 |
+| Canyon Overview — 180k Budget | 10.49M | 180,000 | 168,391 | 15.66 px | 1,588 | 4 indirect | 60.0 |
+| **Canyon Stress (~24M tris)** | **23.91M** | **250,000** | **238,445** | **13.08 px** | **2,253** | **4 indirect** | **59.9** |
 
 ---
 
@@ -50,12 +51,17 @@ Tested on the included **Valley of Webnite** showcase built from four CC0 Poly H
 # Install dependencies
 npm install
 
-# (Optional — already baked in public/assets/) Download CC0 Poly Haven scans & bake .wnite Cluster DAGs
+# Run the interactive WebGPU demo & test harness (pre-baked megascans included in public/assets/)
+npm run dev
+```
+
+Open `http://localhost:5173` in a WebGPU-enabled browser (Chrome, Edge, Safari Technology Preview).
+
+### Re-downloading & Baking Assets (Optional)
+
+```bash
 npx tsx scripts/download-assets.ts
 npm run bake
-
-# Run the interactive WebGPU demo & test harness
-npm run dev
 ```
 
 ### Testing & Verification
@@ -68,9 +74,8 @@ npm test
 npm run build:lib
 npm run build
 
-# Run automated Chrome WebGPU verification & benchmark capture (while preview server is running)
-npx vite preview --host 127.0.0.1 --port 4173
-npm run verify:browser
+# Run automated Chrome WebGPU verification & benchmark capture (while dev/preview server is running)
+WEBNITE_URL=http://localhost:5173 npm run verify:browser
 ```
 
 ---
@@ -96,7 +101,7 @@ const webnite = new WebniteSystem(scene, {
 // 2. Load a pre-baked .wnite Cluster DAG (or build one via buildClusterDAGFromGeometry)
 const boulderGeo = await WebniteGeometry.load('/assets/meshes/namaqualand_boulder_02.wnite');
 
-// 3. Spawn many instances sharing 1 GPU indirect draw call with custom priority weights
+// 3. Spawn instances sharing 1 GPU indirect draw call with custom priority weights
 const hero = new WebniteMesh(boulderGeo, { map, normalMap, armMap }, 'boulder');
 hero.importance = 3.0; // Receives higher triangle allocation under shared budget
 webnite.add(hero);
@@ -107,6 +112,18 @@ renderer.setAnimationLoop(() => {
   renderer.render(scene, camera);
 });
 ```
+
+---
+
+## Project Structure
+
+- `src/lib/` — Reusable Three.js WebGPU extension library (`webnite` and `webnite/preprocess`)
+  - `preprocess/` — Meshletization, heavy-edge cluster grouping, boundary-locked QEM simplification, DAG builder, displacement micro-tessellation
+  - `format/` — Binary `.wnite` encoder/decoder
+  - `runtime/` — `WebniteGeometry`, `WebniteMaterial`, `WebniteMesh`, `WebniteComputePipeline`, `WebniteBudgetController`, `WebniteSystem`
+- `src/demo/` — Interactive megascan showcase, telemetry HUD, and automated benchmark runner
+- `scripts/` — Asset downloader (`download-assets.ts`), offline DAG baker (`bake-assets.ts`), and Playwright Chrome WebGPU verifier (`verify-browser.ts`)
+- `tests/` — Vitest unit tests verifying crack-free mixed-LOD watertightness, binary serialization, and exact budget solving
 
 ---
 
