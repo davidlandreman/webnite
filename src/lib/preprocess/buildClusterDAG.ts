@@ -158,7 +158,12 @@ export async function buildClusterDAG(
   let activeGroupSize = baseGroupSize;
   let level = 0;
 
-  while (currentLevel.length > 1 && level < maxLevels - 1) {
+  const canReduceFoliageRoot = () =>
+    simplifyMode === 'foliage' &&
+    currentLevel.length === 1 &&
+    currentLevel[0].triangleCount > 28;
+
+  while ((currentLevel.length > 1 || canReduceFoliageRoot()) && level < maxLevels - 1) {
     const activeVertCount = foliagePool ? foliagePool.vertexCount : vertexCount;
     const activeRemap = foliagePool ? Uint32Array.from(foliagePool.positionRemap) : positionRemap;
     const groups = partitionClusterGroups(currentLevel, activeRemap, activeGroupSize);
@@ -325,7 +330,11 @@ export async function buildClusterDAG(
 
     // If all remaining clusters are already in 1 single group and made no further reduction,
     // stop BEFORE committing a redundant duplicate root level.
-    if (groups.length === 1 && nextTris >= currentTris * 0.95 && nextClusterCount >= currentLevel.length) {
+    if (
+      groups.length === 1 &&
+      nextTris >= currentTris * 0.95 &&
+      nextClusterCount >= currentLevel.length
+    ) {
       if (foliagePool) {
         foliagePool.positions.length = foliagePoolStartVerts * 3;
         foliagePool.normals.length = foliagePoolStartVerts * 3;
@@ -375,8 +384,9 @@ export async function buildClusterDAG(
       triangles: nextTris,
     });
 
-    // If a single group already collapsed to 1 cluster, we reached the root!
-    if (currentLevel.length <= 1) {
+    // If a single group already collapsed to 1 cluster, we reached the root
+    // (except in 'foliage' mode, which keeps pruning down to a compact far-LOD root cluster <= 28 tris).
+    if (currentLevel.length <= 1 && !canReduceFoliageRoot()) {
       break;
     }
     // If all remaining clusters were already in 1 single group and still >1 cluster,
