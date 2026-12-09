@@ -139,6 +139,19 @@ renderer.setAnimationLoop(() => {
 
 ---
 
+## WebGPU Ecosystem
+
+Part of a suite of modular Three.js WebGPU (`three/webgpu` + `three/tsl`) libraries designed to compose together for high-fidelity browser worlds and city simulators:
+
+| Library | Role |
+| :--- | :--- |
+| **[`webnite`](https://github.com/davidlandreman/webnite)** *(this repo)* | Nanite-style virtualized micro-polygon Cluster-DAG geometry, GPU frustum/backface culling & exact runtime triangle-budget solver |
+| **[`weblumen`](https://github.com/davidlandreman/weblumen)** | Lumen-style real-time 3D Radiance Cascades Global Illumination, hybrid reflections & tiled many-light direct lighting |
+| **[`websubstrate`](https://github.com/davidlandreman/websubstrate)** | Substrate-style composable PBR material layering, 3D snow accumulation & drift deformation, rain puddles & procedural road wear |
+| **[`web-architect`](https://github.com/davidlandreman/web-architect)** | Deterministic procedural micro-polygon architecture compiler, 194-piece architectural catalog & stitched city street corridors |
+
+---
+
 ## Asset Attribution
 
 All photogrammetry models, 2K PBR textures, ground textures, and sky HDRI are sourced from [Poly Haven](https://polyhaven.com/) under the **CC0 Public Domain** license (`namaqualand_cliff_02`, `namaqualand_boulder_02`, `boulder_01`, `marble_bust_01`, `rocky_terrain_02`, `kloofendal_48d_partly_cloudy_puresky`).
