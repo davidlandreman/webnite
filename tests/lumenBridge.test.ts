@@ -83,6 +83,28 @@ describe('Webnite -> WebLumen bridge hooks', () => {
     system.dispose();
   });
 
+  it('respects giProxy: false and toggles 0-instance batch visibility via setPrewarmVisible', async () => {
+    const box = new THREE.BoxGeometry(1, 1, 1, 2, 2, 2);
+    const dag = await buildClusterDAGFromGeometry(box);
+    const geo = new WebniteGeometry(dag);
+
+    const scene = new THREE.Scene();
+    const system = new WebniteSystem(scene);
+    system.registerBatch('empty_batch', geo, { color: '#ffffff' }, 8);
+
+    const decal = new WebniteMesh(geo, { color: '#ff0000', giProxy: false }, 'decal_batch');
+    system.add(decal);
+    expect(system.getCoarseProxyBatches()).toHaveLength(0);
+
+    const emptyProxyMesh = (system as any)._batches.get('empty_batch').proxyMesh as THREE.Mesh;
+    expect(emptyProxyMesh.visible).toBe(false);
+    system.setPrewarmVisible(true);
+    expect(emptyProxyMesh.visible).toBe(true);
+    system.setPrewarmVisible(false);
+    expect(emptyProxyMesh.visible).toBe(false);
+    system.dispose();
+  });
+
   it('tracks previous-frame per-instance matrices accurately when enableVelocity is true', async () => {
     const box = new THREE.BoxGeometry(1, 1, 1, 2, 2, 2);
     const dag = await buildClusterDAGFromGeometry(box);

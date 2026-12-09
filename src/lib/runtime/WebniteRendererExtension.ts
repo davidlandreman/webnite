@@ -40,6 +40,8 @@ interface AssetBatch {
   materialHandle: WebniteMaterialHandle;
   proxyGeometry: THREE.BufferGeometry;
   proxyMesh: THREE.Mesh;
+  albedoTint: THREE.Color;
+  emissiveColor: THREE.Color;
 }
 
 /** Snapshot of a single Webnite instance exposed to external GI / occlusion / physics systems. */
@@ -62,6 +64,7 @@ export interface WebniteCoarseProxyBatch {
   readonly emissiveIntensity: number;
   readonly useInstanceColor: boolean;
   readonly castShadow: boolean;
+  readonly giProxy: boolean;
   readonly instances: readonly WebniteCoarseProxyInstance[];
 }
 
@@ -193,6 +196,17 @@ export class WebniteSystem {
   }
 
   /**
+   * Temporarily reveal or restore all registered batch proxy meshes (even 0-instance batches)
+   * so external pipelines (e.g. `WebLumenSystem` MRT prewarm) can precompile every Webnite
+   * batch's render/shadow pipelines asynchronously during startup.
+   */
+  public setPrewarmVisible(visible: boolean): void {
+    for (const batch of this._batches.values()) {
+      batch.proxyMesh.visible = visible ? true : this._enabled && batch.instances.length > 0;
+    }
+  }
+
+  /**
    * Asynchronously precompile all registered Webnite compute, PBR render, and shadow pipelines
    * off the main thread using `WebGPURenderer.compileComputeAsync` and `compileAsync`.
    * Ideal to await during an application loading screen for hitch-free runtime performance.
@@ -200,7 +214,8 @@ export class WebniteSystem {
   public async prewarm(
     renderer: WebGPURenderer,
     camera: THREE.PerspectiveCamera,
-    onProgress?: (progress: WebnitePrewarmProgress) => void
+    onProgress?: (progress: WebnitePrewarmProgress) => void,
+    options?: { readonly skipSceneCompile?: boolean }
   ): Promise<void> {
     const computeNodes: any[] = [
       this._globalState.resetGlobalCompute,
@@ -236,17 +251,15 @@ export class WebniteSystem {
     // every batch's PBR + shadow render pipeline asynchronously (even for 0-instance batches).
     const totalRender = this._batches.size;
     onProgress?.({ stage: 'render', completed: 0, total: totalRender });
-    for (const batch of this._batches.values()) {
-      batch.proxyMesh.visible = true;
-    }
+    if (!options?.skipSceneCompile) {
+      this.setPrewarmVisible(true);
 
-    try {
-      if (typeof anyRenderer.compileAsync === 'function') {
-        await anyRenderer.compileAsync(this.scene, camera);
-      }
-    } finally {
-      for (const batch of this._batches.values()) {
-        batch.proxyMesh.visible = this._enabled && batch.instances.length > 0;
+      try {
+        if (typeof anyRenderer.compileAsync === 'function') {
+          await anyRenderer.compileAsync(this.scene, camera);
+        }
+      } finally {
+        this.setPrewarmVisible(false);
       }
     }
     onProgress?.({ stage: 'render', completed: totalRender, total: totalRender });
@@ -504,6 +517,7 @@ export class WebniteSystem {
     const out: WebniteCoarseProxyBatch[] = [];
     for (const batch of this._batches.values()) {
       if (batch.instances.length === 0) continue;
+      if (batch.materialOptions.giProxy === false) continue;
       const instances: WebniteCoarseProxyInstance[] = [];
       for (let i = 0; i < batch.instances.length; i++) {
         const inst = batch.instances[i];
@@ -525,11 +539,12 @@ export class WebniteSystem {
         geometry: batch.geometry,
         localBounds: batch.geometry.bounds,
         coarseClusterBounds: batch.geometry.getCoarseBounds(),
-        albedoTint: new THREE.Color(batch.materialOptions.color ?? 0xffffff),
-        emissiveColor: new THREE.Color(batch.materialOptions.emissive ?? 0x000000),
+        albedoTint: batch.albedoTint,
+        emissiveColor: batch.emissiveColor,
         emissiveIntensity: batch.materialOptions.emissiveIntensity ?? 0,
         useInstanceColor: batch.materialOptions.useInstanceColor === true,
         castShadow: Boolean(batch.materialOptions.castShadow),
+        giProxy: true,
         instances,
       });
     }
@@ -809,6 +824,8 @@ export class WebniteSystem {
       materialHandle,
       proxyGeometry,
       proxyMesh,
+      albedoTint: new THREE.Color(materialOptions.color ?? 0xffffff),
+      emissiveColor: new THREE.Color(materialOptions.emissive ?? 0x000000),
     };
   }
 

@@ -112,6 +112,12 @@ export interface WebniteMaterialOptions {
   /** Whether the batched indirect draw proxy mesh receives shadows (default false). */
   receiveShadow?: boolean;
   /**
+   * Whether this asset batch exports coarse root-cluster proxies to external GI / SDF systems
+   * such as `WebLumenSystem` via `getCoarseProxyBatches()` (default true; set false for decals,
+   * transparent glass, or sub-voxel decorative sub-parts).
+   */
+  giProxy?: boolean;
+  /**
    * Optional previous-frame instance transform storage buffer (4 vec4s/instance).
    * Managed automatically by `WebniteSystem` when `enableVelocity: true` so Three.js
    * MRT `velocity` passes (TRAA, MotionBlur, WebLumen) emit exact per-instance motion vectors.
@@ -300,25 +306,7 @@ export function createWebniteMaterial(
       .add(c2.mul(localPos.z))
       .add(c3);
 
-    const finalWp = select(info.isValid, wp, vec3(0.0, 0.0, 0.0));
-
-    if (prevInstancePoolNode) {
-      const pBase = info.instIdx.mul(uint(PREV_INSTANCE_VEC4_STRIDE));
-      const p0 = prevInstancePoolNode.element(pBase).xyz;
-      const p1 = prevInstancePoolNode.element(pBase.add(uint(1))).xyz;
-      const p2 = prevInstancePoolNode.element(pBase.add(uint(2))).xyz;
-      const p3 = prevInstancePoolNode.element(pBase.add(uint(3))).xyz;
-      const prevWp = p0
-        .mul(localPos.x)
-        .add(p1.mul(localPos.y))
-        .add(p2.mul(localPos.z))
-        .add(p3);
-      positionPrevious.assign(select(info.isValid, prevWp, vec3(0.0, 0.0, 0.0)));
-    } else {
-      positionPrevious.assign(finalWp);
-    }
-
-    return finalWp;
+    return select(info.isValid, wp, vec3(0.0, 0.0, 0.0));
   });
 
   const pulledWorldNormal = Fn(() => {
@@ -581,6 +569,16 @@ export function createWebniteMaterial(
       isValidNode,
     });
   }
+
+  // Always wrap the final positionNode (including any customizeMaterial wind/displacement
+  // overrides!) at the top level so Three.js VelocityNode receives exact world-space
+  // `positionPrevious` in setupPosition rather than defaulting to vec3(0, 0, 0).
+  const finalPosNode = material.positionNode ?? worldPosNode;
+  const prevPosForVelocity = prevInstancePoolNode ? prevWorldPosNode : finalPosNode;
+  material.positionNode = Fn(() => {
+    positionPrevious.assign(prevPosForVelocity);
+    return finalPosNode;
+  })();
 
   return {
     material,
