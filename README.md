@@ -6,6 +6,18 @@ Instead of switching monolithic LOD meshes, Webnite preprocesses high-polygon me
 
 ---
 
+## WebGPU Demo Showcase
+
+![Valley of Webnite — 10.49M Virtualized Triangles at 60 FPS](docs/images/01-sanctuary-pbr.png)
+***Valley of Webnite** rendering **10.49M virtualized triangles** in **239.3k active triangles** across **4 GPU indirect draw calls** at **60 FPS** in Chrome WebGPU.*
+
+| Hero Megascan Close-Up (PBR) | Real-Time Meshlet Clusters | Continuous LOD Heatmap |
+| :---: | :---: | :---: |
+| ![Hero Bust Close-Up](docs/images/02-closeup-pbr.png) | ![Nanite Meshlet Clusters](docs/images/03-sanctuary-clusters.png) | ![Cluster LOD Heatmap](docs/images/04-sanctuary-lod-heatmap.png) |
+| *Crack-free high-detail hero priority (`3.0×` importance)* | *Color-coded ≤128-triangle GPU-culled clusters* | *Per-cluster continuous LOD cut across distance* |
+
+---
+
 ## Key Capabilities
 
 - **Crack-Free Cluster DAG Preprocessor (`webnite/preprocess`)**:
