@@ -39,6 +39,14 @@ export class WebniteMesh extends THREE.Object3D {
    */
   public customParam = 0.0;
 
+  /**
+   * When true, marks this instance's world transform, color, visibility, and customParam as static
+   * after upload so `WebniteSystem` skips per-frame CPU matrix iteration and GPU buffer re-uploads
+   * for batches whose instances are all static. Call `webnite.markStaticDirty(mesh.batchKey)` after
+   * mutating a static instance's transform or properties.
+   */
+  public staticTransform = false;
+
   /** Flag marking this object as a Webnite virtualized mesh. */
   public readonly isWebniteMesh = true;
 

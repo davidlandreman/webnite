@@ -220,6 +220,10 @@ export interface WebniteStats {
   culledFrustum: number;
   /** Clusters discarded by GPU normal-cone backface culling. */
   culledBackface: number;
+  /** Clusters discarded by GPU Hi-Z depth-pyramid occlusion culling. */
+  culledOcclusion: number;
+  /** Clusters discarded by whole-instance sub-pixel / small-feature culling. */
+  culledSmallFeature: number;
   /** Resolved projected pixel-error threshold chosen by the GPU budget solver. */
   resolvedErrorThreshold: number;
   /** Full LOD-0 triangles currently inside the frustum (before DAG simplification). */

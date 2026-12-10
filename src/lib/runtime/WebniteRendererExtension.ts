@@ -42,6 +42,15 @@ interface AssetBatch {
   proxyMesh: THREE.Mesh;
   albedoTint: THREE.Color;
   emissiveColor: THREE.Color;
+  /** True when instance transforms/visibility/colors must be re-packed & uploaded to GPU. */
+  dirty: boolean;
+  /** True when every instance in this batch has `staticTransform === true`. */
+  allStatic: boolean;
+  /** Counts consecutive clean frames after upload so velocity prevBuffer settles in 2 frames. */
+  prevSyncedFrames: number;
+  cachedVisibleCount: number;
+  cachedVirtualizedTris: number;
+  cachedInstanceClusters: number;
 }
 
 /** Snapshot of a single Webnite instance exposed to external GI / occlusion / physics systems. */
@@ -81,6 +90,19 @@ export interface WebniteSystemOptions {
   frustumCulling?: boolean;
   /** Enable GPU normal-cone backface cluster culling (default true). */
   backfaceCulling?: boolean;
+  /**
+   * Enable conservative GPU Hi-Z depth-pyramid occlusion culling whenever an opaque scene
+   * `DepthTexture` is provided via `setOcclusionDepthTexture(...)` (default true).
+   */
+  occlusionCulling?: boolean;
+  /**
+   * Whole-instance minimum projected screen diameter in pixels (default 0 = disabled).
+   * Setting e.g. `1.5–2.5` culls distant sub-pixel trim/props cleanly so massive scenes never
+   * hit an O(N) root-cluster triangle floor.
+   */
+  minScreenSizePx?: number;
+  /** Conservative depth bias for Hi-Z occlusion tests in NDC depth units (default 0.0003). */
+  hizDepthBias?: number;
   /** Initial visualization mode (default 'pbr'). */
   visualizationMode?: VisualizationMode;
   /** How often (in frames) to schedule non-blocking GPU stats readback (default 8). */
@@ -108,6 +130,11 @@ export class WebniteSystem {
   public readonly budget: WebniteBudgetController;
   public frustumCulling: boolean;
   public backfaceCulling: boolean;
+  public occlusionCulling: boolean;
+  /** Whole-instance minimum projected screen diameter in pixels (0 = disabled). */
+  public minScreenSizePx: number;
+  /** Conservative depth bias for Hi-Z occlusion tests in NDC depth units. */
+  public hizDepthBias: number;
   /** When true, locks the culling/DAG camera pose so you can fly around and inspect the frozen cut! */
   public freezeCulling = false;
   public statsReadbackInterval: number;
@@ -125,10 +152,27 @@ export class WebniteSystem {
 
   private readonly _frustum = new THREE.Frustum();
   private readonly _projScreenMatrix = new THREE.Matrix4();
+  private readonly _currCamPos = new THREE.Vector3();
+  private readonly _currCamDir = new THREE.Vector3();
+  private readonly _currProjScaleUV = new THREE.Vector2(0.5, 0.5);
+  private readonly _renderSize = new THREE.Vector2();
   private readonly _frozenCamPos = new THREE.Vector3();
   private readonly _frozenFrustumPlanes = Array.from({ length: 6 }, () => new THREE.Vector4());
   private _frozenProjScale = 800;
   private _hasFrozenPose = false;
+  private _frozenOcclusionActive = false;
+
+  // Previous-frame Hi-Z occlusion reprojection state
+  private _occlusionDepthTex: THREE.DepthTexture | null = null;
+  private _occlusionDepthW = 0;
+  private _occlusionDepthH = 0;
+  private readonly _prevHiZViewProj = new THREE.Matrix4();
+  private readonly _prevHiZCamPos = new THREE.Vector3();
+  private readonly _prevHiZCamDir = new THREE.Vector3(0, 0, -1);
+  private readonly _prevHiZProjScaleUV = new THREE.Vector2(0.5, 0.5);
+  private _prevHiZW = 0;
+  private _prevHiZH = 0;
+  private _hasPrevHiZPose = false;
 
   private _frameCounter = 0;
   private _readbackInFlight = false;
@@ -139,6 +183,9 @@ export class WebniteSystem {
     this.budget = new WebniteBudgetController(options.budget);
     this.frustumCulling = options.frustumCulling ?? true;
     this.backfaceCulling = options.backfaceCulling ?? true;
+    this.occlusionCulling = options.occlusionCulling ?? true;
+    this.minScreenSizePx = Math.max(0, options.minScreenSizePx ?? 0);
+    this.hizDepthBias = Math.max(0, options.hizDepthBias ?? 0.0003);
     this._vizMode = options.visualizationMode ?? 'pbr';
     this.statsReadbackInterval = options.statsReadbackInterval ?? 8;
     this._initialBatchCapacity = Math.max(1, options.initialBatchCapacity ?? 16);
@@ -152,11 +199,65 @@ export class WebniteSystem {
       renderedTriangles: 0,
       culledFrustum: 0,
       culledBackface: 0,
+      culledOcclusion: 0,
+      culledSmallFeature: 0,
       resolvedErrorThreshold: 1.0,
       lod0VisibleTriangles: 0,
       targetTriangleBudget: this.budget.effectiveTriangleBudget,
       drawCalls: 0,
     };
+  }
+
+  /**
+   * Bind an opaque scene `DepthTexture` (e.g. from `WebLumenSystem.getSceneDepthTarget()`)
+   * for GPU Hi-Z occlusion culling. Pass `null` to disable depth-based occlusion culling.
+   */
+  public setOcclusionDepthTexture(
+    depthTexture: THREE.DepthTexture | null,
+    width?: number,
+    height?: number
+  ): this {
+    const imgW = Number((depthTexture?.image as { width?: number } | null)?.width ?? 0);
+    const imgH = Number((depthTexture?.image as { height?: number } | null)?.height ?? 0);
+    const nextW = depthTexture ? Math.max(0, Math.round(width ?? imgW)) : 0;
+    const nextH = depthTexture ? Math.max(0, Math.round(height ?? imgH)) : 0;
+    const changed =
+      depthTexture !== this._occlusionDepthTex ||
+      nextW !== this._occlusionDepthW ||
+      nextH !== this._occlusionDepthH;
+
+    this._occlusionDepthTex = depthTexture;
+    this._occlusionDepthW = nextW;
+    this._occlusionDepthH = nextH;
+
+    if (!depthTexture) {
+      this._globalState.hizPyramid.setDepthTexture(null);
+      this._hasPrevHiZPose = false;
+    } else if (changed && nextW > 0 && nextH > 0) {
+      // Wait 1 clean frame after a resize/rebind before enabling Hi-Z culling
+      this._hasPrevHiZPose = false;
+    }
+    return this;
+  }
+
+  /**
+   * Mark static batch instance buffers dirty after mutating `staticTransform = true` meshes
+   * (e.g., changing visibility, scale, or tint). Omit `batchKey` to mark all batches dirty.
+   */
+  public markStaticDirty(batchKey?: string): this {
+    if (batchKey !== undefined) {
+      const batch = this._batches.get(batchKey);
+      if (batch) {
+        batch.dirty = true;
+        batch.prevSyncedFrames = 0;
+      }
+      return this;
+    }
+    for (const batch of this._batches.values()) {
+      batch.dirty = true;
+      batch.prevSyncedFrames = 0;
+    }
+    return this;
   }
 
   /**
@@ -220,6 +321,7 @@ export class WebniteSystem {
     const computeNodes: any[] = [
       this._globalState.resetGlobalCompute,
       this._globalState.solveBudgetCompute,
+      ...this._globalState.hizPyramid.getPrewarmComputes(),
     ];
     for (const batch of this._batches.values()) {
       computeNodes.push(
@@ -297,7 +399,9 @@ export class WebniteSystem {
   public addAssembly(assembly: WebniteAssembly): this {
     if (this._assemblies.has(assembly)) return this;
     this._assemblies.add(assembly);
-    this.scene.add(assembly);
+    if (!assembly.staticTransform) {
+      this.scene.add(assembly);
+    }
     assembly.syncChildren();
     this.addMany(assembly._childMeshes);
     return this;
@@ -309,7 +413,9 @@ export class WebniteSystem {
     for (const asm of assemblies) {
       if (this._assemblies.has(asm)) continue;
       this._assemblies.add(asm);
-      this.scene.add(asm);
+      if (!asm.staticTransform) {
+        this.scene.add(asm);
+      }
       asm.syncChildren();
       for (const ch of asm._childMeshes) allChildren.push(ch);
     }
@@ -323,7 +429,9 @@ export class WebniteSystem {
   public removeAssembly(assembly: WebniteAssembly): this {
     if (!this._assemblies.has(assembly)) return this;
     this._assemblies.delete(assembly);
-    this.scene.remove(assembly);
+    if (assembly.parent === this.scene) {
+      this.scene.remove(assembly);
+    }
     for (const ch of assembly._childMeshes) {
       this.remove(ch);
     }
@@ -333,7 +441,9 @@ export class WebniteSystem {
   /** Add a WebniteMesh instance to the scene and virtualized GPU pipeline. */
   public add(mesh: WebniteMesh): this {
     if (this._meshToBatchKey.has(mesh)) return this;
-    this.scene.add(mesh);
+    if (!mesh.staticTransform) {
+      this.scene.add(mesh);
+    }
 
     const key = mesh.batchKey;
     const existing = this._batches.get(key);
@@ -350,6 +460,9 @@ export class WebniteSystem {
       this._batches.set(key, batch);
     } else if (existing.instances.length < existing.capacity) {
       existing.instances.push(mesh);
+      existing.dirty = true;
+      existing.prevSyncedFrames = 0;
+      if (!mesh.staticTransform) existing.allStatic = false;
       existing.proxyMesh.visible = this._enabled;
     } else {
       // Grow batch capacity cleanly (powers of 2)
@@ -378,7 +491,9 @@ export class WebniteSystem {
     const grouped = new Map<string, WebniteMesh[]>();
     for (const m of meshes) {
       if (this._meshToBatchKey.has(m)) continue;
-      this.scene.add(m);
+      if (!m.staticTransform) {
+        this.scene.add(m);
+      }
       let list = grouped.get(m.batchKey);
       if (!list) {
         list = [];
@@ -407,6 +522,8 @@ export class WebniteSystem {
         const combined = [...existing.instances, ...list];
         if (combined.length <= existing.capacity) {
           existing.instances = combined;
+          existing.dirty = true;
+          existing.prevSyncedFrames = 0;
           existing.proxyMesh.visible = this._enabled && combined.length > 0;
         } else {
           const cap = Math.max(existing.capacity * 2, 1 << Math.ceil(Math.log2(combined.length)));
@@ -439,12 +556,16 @@ export class WebniteSystem {
   public remove(mesh: WebniteMesh): this {
     const key = this._meshToBatchKey.get(mesh);
     if (!key) return this;
-    this.scene.remove(mesh);
+    if (mesh.parent === this.scene) {
+      this.scene.remove(mesh);
+    }
     this._meshToBatchKey.delete(mesh);
 
     const batch = this._batches.get(key);
     if (batch) {
       batch.instances = batch.instances.filter((m) => m !== mesh);
+      batch.dirty = true;
+      batch.prevSyncedFrames = 0;
       if (batch.instances.length === 0) {
         if (batch.preRegistered) {
           batch.proxyMesh.visible = false;
@@ -561,19 +682,26 @@ export class WebniteSystem {
 
     // 1. Update camera frustum planes & projection scale (unless frozen for debug inspection)
     camera.updateMatrixWorld();
-    const renderSize = new THREE.Vector2();
-    renderer.getSize(renderSize);
-    const viewportHeight = Math.max(1, renderSize.y * renderer.getPixelRatio());
+    renderer.getSize(this._renderSize);
+    const viewportHeight = Math.max(1, this._renderSize.y * renderer.getPixelRatio());
     // projectionMatrix.elements[5] == 1 / tan(fovY / 2)
     const projScale = camera.projectionMatrix.elements[5] * viewportHeight * 0.5;
+    const isReversedDepth = Boolean((renderer as any).reversedDepth);
+
+    camera.getWorldPosition(this._currCamPos);
+    camera.getWorldDirection(this._currCamDir);
+    this._projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    this._currProjScaleUV.set(
+      Math.abs(camera.projectionMatrix.elements[0]) * 0.5,
+      Math.abs(camera.projectionMatrix.elements[5]) * 0.5
+    );
 
     if (!this.freezeCulling || !this._hasFrozenPose) {
-      camera.getWorldPosition(this._frozenCamPos);
-      this._projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+      this._frozenCamPos.copy(this._currCamPos);
       this._frustum.setFromProjectionMatrix(
         this._projScreenMatrix,
         camera.coordinateSystem,
-        Boolean((renderer as any).reversedDepth)
+        isReversedDepth
       );
       for (let i = 0; i < 6; i++) {
         const pl = this._frustum.planes[i];
@@ -589,6 +717,56 @@ export class WebniteSystem {
       this._globalState.uFrustumPlanes[i].value.copy(this._frozenFrustumPlanes[i]);
     }
 
+    // 1b. Configure conservative previous-frame Hi-Z occlusion culling (guard teleports & resizes)
+    let hizBuildPasses: readonly any[] | null = null;
+    const hasValidDepthSource =
+      this.occlusionCulling &&
+      this._occlusionDepthTex !== null &&
+      this._occlusionDepthW > 0 &&
+      this._occlusionDepthH > 0;
+
+    if (this.freezeCulling && this._hasFrozenPose) {
+      this._globalState.uEnableOcclusionCull.value = this._frozenOcclusionActive ? 1 : 0;
+    } else if (hasValidDepthSource && this._hasPrevHiZPose) {
+      const sameDims =
+        this._occlusionDepthW === this._prevHiZW && this._occlusionDepthH === this._prevHiZH;
+      const camJump = this._currCamPos.distanceTo(this._prevHiZCamPos);
+      const dirDot = this._currCamDir.dot(this._prevHiZCamDir);
+      if (sameDims && camJump < 30.0 && dirDot > 0.65) {
+        this._globalState.hizPyramid.setDepthTexture(
+          this._occlusionDepthTex,
+          this._occlusionDepthW,
+          this._occlusionDepthH,
+          isReversedDepth
+        );
+        hizBuildPasses = this._globalState.hizPyramid.getBuildComputePasses();
+        this._globalState.uPrevViewProj.value.copy(this._prevHiZViewProj);
+        this._globalState.uPrevCameraPos.value.copy(this._prevHiZCamPos);
+        this._globalState.uPrevProjScaleUV.value.copy(this._prevHiZProjScaleUV);
+        this._globalState.uHizDepthBias.value = this.hizDepthBias;
+        this._globalState.uReversedDepth.value = isReversedDepth ? 1 : 0;
+        this._globalState.uEnableOcclusionCull.value = hizBuildPasses ? 1 : 0;
+        this._frozenOcclusionActive = Boolean(hizBuildPasses);
+      } else {
+        this._globalState.uEnableOcclusionCull.value = 0;
+        this._frozenOcclusionActive = false;
+      }
+    } else {
+      this._globalState.uEnableOcclusionCull.value = 0;
+      this._frozenOcclusionActive = false;
+    }
+
+    // Record current frame pose for NEXT frame's Hi-Z reprojection
+    if (!this.freezeCulling) {
+      this._prevHiZViewProj.copy(this._projScreenMatrix);
+      this._prevHiZCamPos.copy(this._currCamPos);
+      this._prevHiZCamDir.copy(this._currCamDir);
+      this._prevHiZProjScaleUV.copy(this._currProjScaleUV);
+      this._prevHiZW = this._occlusionDepthW;
+      this._prevHiZH = this._occlusionDepthH;
+      this._hasPrevHiZPose = this._occlusionDepthTex !== null && this._occlusionDepthW > 0;
+    }
+
     // 2. Sync complexity budget & culling uniforms
     const effectiveBudget = this.budget.effectiveTriangleBudget;
     this._globalState.uTriangleBudget.value = effectiveBudget;
@@ -597,8 +775,10 @@ export class WebniteSystem {
     this._globalState.uFixedErrorPx.value = this.budget.fixedErrorPixels;
     this._globalState.uEnableFrustumCull.value = this.frustumCulling ? 1 : 0;
     this._globalState.uEnableBackfaceCull.value = this.backfaceCulling ? 1 : 0;
+    this._globalState.uMinScreenSizePx.value = Math.max(0, this.minScreenSizePx);
 
     // 3. Sync instance transforms & importance weights to GPU storage buffers
+    //    (batches where every instance has `staticTransform = true` skip CPU iteration & upload when clean!)
     let totalVirtualizedTris = 0;
     let totalInstanceClusters = 0;
 
@@ -615,69 +795,103 @@ export class WebniteSystem {
         continue;
       }
 
-      const dataArr = batch.instanceDataArray;
-      const prevArr = batch.prevInstanceDataArray;
-      const floatStride = INSTANCE_VEC4_STRIDE * 4; // 24 floats per instance
-      const prevFloatStride = PREV_INSTANCE_VEC4_STRIDE * 4; // 16 floats per instance
-      let visibleInBatch = 0;
+      const needsFullSync = !batch.allStatic || batch.dirty;
+      const needsPrevSettle =
+        !needsFullSync && Boolean(batch.prevInstanceBuffer) && batch.prevSyncedFrames < 2;
 
-      for (let i = 0; i < count; i++) {
-        const inst = batch.instances[i];
-        if (inst.matrixAutoUpdate || inst.matrixWorldNeedsUpdate) {
-          inst.updateWorldMatrix(true, false);
-        }
-        const e = inst.matrixWorld.elements;
-        const base = i * floatStride;
-        dataArr.set(e, base);
+      if (needsFullSync) {
+        const dataArr = batch.instanceDataArray;
+        const prevArr = batch.prevInstanceDataArray;
+        const floatStride = INSTANCE_VEC4_STRIDE * 4; // 24 floats per instance
+        const prevFloatStride = PREV_INSTANCE_VEC4_STRIDE * 4; // 16 floats per instance
+        let visibleInBatch = 0;
+        let allStatic = true;
 
-        if (prevArr) {
-          let prevMat = this._prevWorldMatrices.get(inst);
-          const prevBase = i * prevFloatStride;
-          if (!prevMat) {
-            prevMat = new Float32Array(16);
-            prevMat.set(e);
-            this._prevWorldMatrices.set(inst, prevMat);
-            prevArr.set(e, prevBase);
-          } else {
-            prevArr.set(prevMat, prevBase);
-            prevMat.set(e);
+        for (let i = 0; i < count; i++) {
+          const inst = batch.instances[i];
+          if (!inst.staticTransform) allStatic = false;
+          if (inst.matrixAutoUpdate || inst.matrixWorldNeedsUpdate) {
+            inst.updateWorldMatrix(true, false);
+          }
+          const e = inst.matrixWorld.elements;
+          const base = i * floatStride;
+          dataArr.set(e, base);
+
+          if (prevArr) {
+            let prevMat = this._prevWorldMatrices.get(inst);
+            const prevBase = i * prevFloatStride;
+            if (!prevMat) {
+              prevMat = new Float32Array(16);
+              prevMat.set(e);
+              this._prevWorldMatrices.set(inst, prevMat);
+              prevArr.set(e, prevBase);
+            } else {
+              prevArr.set(prevMat, prevBase);
+              prevMat.set(e);
+            }
+          }
+
+          // Compute max axis scale directly from matrix columns (avoids full TRS decompose overhead!)
+          const sx = Math.hypot(e[0], e[1], e[2]);
+          const sy = Math.hypot(e[4], e[5], e[6]);
+          const sz = Math.hypot(e[8], e[9], e[10]);
+          const maxScale = Math.max(sx, sy, sz, 1e-5);
+
+          const isVis = inst.visible ? 1.0 : 0.0;
+          dataArr[base + 16] = maxScale;
+          dataArr[base + 17] = Math.max(0.01, inst.importance);
+          dataArr[base + 18] = isVis;
+          dataArr[base + 19] = i;
+          dataArr[base + 20] = inst.color.r;
+          dataArr[base + 21] = inst.color.g;
+          dataArr[base + 22] = inst.color.b;
+          dataArr[base + 23] = inst.customParam;
+
+          if (inst.visible) {
+            visibleInBatch++;
           }
         }
 
-        // Compute max axis scale directly from matrix columns (avoids full TRS decompose overhead!)
-        const sx = Math.hypot(e[0], e[1], e[2]);
-        const sy = Math.hypot(e[4], e[5], e[6]);
-        const sz = Math.hypot(e[8], e[9], e[10]);
-        const maxScale = Math.max(sx, sy, sz, 1e-5);
+        batch.allStatic = allStatic;
+        batch.dirty = false;
+        batch.prevSyncedFrames = allStatic ? 1 : 0;
+        batch.cachedVisibleCount = visibleInBatch;
+        batch.cachedVirtualizedTris = visibleInBatch * batch.geometry.lod0TriangleCount;
+        batch.cachedInstanceClusters = visibleInBatch * batch.geometry.clusterCount;
 
-        const isVis = inst.visible ? 1.0 : 0.0;
-        dataArr[base + 16] = maxScale;
-        dataArr[base + 17] = Math.max(0.01, inst.importance);
-        dataArr[base + 18] = isVis;
-        dataArr[base + 19] = i;
-        dataArr[base + 20] = inst.color.r;
-        dataArr[base + 21] = inst.color.g;
-        dataArr[base + 22] = inst.color.b;
-        dataArr[base + 23] = inst.customParam;
-
-        if (inst.visible) {
-          visibleInBatch++;
-          totalVirtualizedTris += batch.geometry.lod0TriangleCount;
-          totalInstanceClusters += batch.geometry.clusterCount;
+        if (visibleInBatch > 0) {
+          batch.instanceBuffer.needsUpdate = true;
+          if (batch.prevInstanceBuffer) {
+            batch.prevInstanceBuffer.needsUpdate = true;
+          }
         }
+      } else if (needsPrevSettle && batch.prevInstanceDataArray && batch.prevInstanceBuffer) {
+        // Copy current matrices into prevInstanceBuffer once so static instances emit 0 velocity
+        const dataArr = batch.instanceDataArray;
+        const prevArr = batch.prevInstanceDataArray;
+        const floatStride = INSTANCE_VEC4_STRIDE * 4;
+        const prevFloatStride = PREV_INSTANCE_VEC4_STRIDE * 4;
+        for (let i = 0; i < count; i++) {
+          const base = i * floatStride;
+          const prevBase = i * prevFloatStride;
+          for (let j = 0; j < 16; j++) {
+            prevArr[prevBase + j] = dataArr[base + j];
+          }
+        }
+        batch.prevInstanceBuffer.needsUpdate = true;
+        batch.prevSyncedFrames++;
       }
 
-      if (visibleInBatch === 0) {
+      if (batch.cachedVisibleCount === 0) {
         batch.proxyMesh.visible = false;
         continue;
       }
 
+      totalVirtualizedTris += batch.cachedVirtualizedTris;
+      totalInstanceClusters += batch.cachedInstanceClusters;
+
       batch.proxyMesh.visible = true;
       activeDrawCalls++;
-      batch.instanceBuffer.needsUpdate = true;
-      if (batch.prevInstanceBuffer) {
-        batch.prevInstanceBuffer.needsUpdate = true;
-      }
       batch.kernels.uActiveWorkItems.value = count * batch.geometry.clusterCount;
 
       resetPasses.push(batch.kernels.resetBatchCompute);
@@ -696,13 +910,22 @@ export class WebniteSystem {
       return;
     }
 
-    // 4. Encode all 3 compute phases synchronously into the GPU command stream!
-    renderer.compute([
-      ...resetPasses,
-      ...histPasses,
-      this._globalState.solveBudgetCompute,
-      ...selectPasses,
-    ]);
+    // 4. Encode Hi-Z pyramid + all 3 culling/compaction compute phases synchronously into the GPU stream!
+    const computeQueue: any[] = hizBuildPasses
+      ? [
+          ...hizBuildPasses,
+          ...resetPasses,
+          ...histPasses,
+          this._globalState.solveBudgetCompute,
+          ...selectPasses,
+        ]
+      : [
+          ...resetPasses,
+          ...histPasses,
+          this._globalState.solveBudgetCompute,
+          ...selectPasses,
+        ];
+    renderer.compute(computeQueue);
 
     // 5. Periodic non-blocking async telemetry readback for HUD & benchmark harness
     this._frameCounter++;
@@ -731,6 +954,8 @@ export class WebniteSystem {
     this._stats.renderedTriangles = statsU32[1];
     this._stats.culledFrustum = statsU32[2];
     this._stats.culledBackface = statsU32[3];
+    this._stats.culledOcclusion = statsU32[4] ?? 0;
+    this._stats.culledSmallFeature = statsU32[5] ?? 0;
     this._stats.resolvedErrorThreshold = resF32[0];
     this._stats.lod0VisibleTriangles = resU32[2];
 
@@ -831,6 +1056,12 @@ export class WebniteSystem {
       proxyMesh,
       albedoTint: new THREE.Color(materialOptions.color ?? 0xffffff),
       emissiveColor: new THREE.Color(materialOptions.emissive ?? 0x000000),
+      dirty: true,
+      allStatic: instances.length > 0 && instances.every((m) => m.staticTransform),
+      prevSyncedFrames: 0,
+      cachedVisibleCount: 0,
+      cachedVirtualizedTris: 0,
+      cachedInstanceClusters: 0,
     };
   }
 

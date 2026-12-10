@@ -34,6 +34,16 @@ export {
   solveBudgetHistogramCPU,
 } from './runtime/WebniteBudgetController.js';
 export type { BudgetControllerConfig } from './runtime/WebniteBudgetController.js';
+export {
+  HIZ_BASE_HEIGHT,
+  HIZ_BASE_WIDTH,
+  HIZ_MIP_COUNT,
+  HIZ_MIP_HEIGHTS,
+  HIZ_MIP_OFFSETS,
+  HIZ_MIP_WIDTHS,
+  HIZ_TOTAL_FLOATS,
+  WebniteHiZPyramid,
+} from './runtime/WebniteHiZPyramid.js';
 export { WebniteSystem } from './runtime/WebniteRendererExtension.js';
 export type {
   WebniteCoarseProxyBatch,

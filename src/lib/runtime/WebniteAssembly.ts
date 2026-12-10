@@ -77,6 +77,11 @@ export interface WebniteAssemblyOptions {
   leanX?: number;
   /** Static pose lean around local Z axis in radians (default 0). */
   leanZ?: number;
+  /**
+   * When true, marks all composed child meshes as static so `WebniteSystem` skips per-frame CPU
+   * matrix iteration and GPU buffer re-uploads (ideal for static trees/foliage swaying on GPU).
+   */
+  staticTransform?: boolean;
 }
 
 /** Deterministic hash in [0, 1) for per-instance assembly pruning variation. */
@@ -102,6 +107,7 @@ export class WebniteAssembly extends THREE.Object3D {
   public pruningSeed: number;
   public leanX: number;
   public leanZ: number;
+  public staticTransform: boolean;
 
   /** @internal Composed child WebniteMesh handles registered into WebniteSystem batches. */
   public readonly _childMeshes: WebniteMesh[] = [];
@@ -128,6 +134,7 @@ export class WebniteAssembly extends THREE.Object3D {
     this.pruningSeed = options.pruningSeed ?? 0;
     this.leanX = options.leanX ?? 0;
     this.leanZ = options.leanZ ?? 0;
+    this.staticTransform = options.staticTransform ?? false;
 
     if (blueprint.basePart) {
       const bm = new WebniteMesh(
@@ -136,6 +143,7 @@ export class WebniteAssembly extends THREE.Object3D {
         blueprint.basePart.batchKey
       );
       bm.matrixAutoUpdate = false;
+      bm.staticTransform = this.staticTransform;
       this._baseMesh = bm;
       this._childMeshes.push(bm);
     } else {
@@ -152,6 +160,7 @@ export class WebniteAssembly extends THREE.Object3D {
 
       const pm = new WebniteMesh(partSpec.geometry, partSpec.materialOptions, partSpec.batchKey);
       pm.matrixAutoUpdate = false;
+      pm.staticTransform = this.staticTransform;
 
       // Blend placement's structural keepPriority with per-instance deterministic jitter
       const basePrio = pl.keepPriority ?? 0.5;
@@ -203,6 +212,7 @@ export class WebniteAssembly extends THREE.Object3D {
       this._baseMesh.matrixWorldNeedsUpdate = false;
       this._baseMesh.visible = this.visible;
       this._baseMesh.importance = this.importance;
+      this._baseMesh.staticTransform = this.staticTransform;
       this._baseMesh.color.copy(this.color);
       this._baseMesh.customParam = this.customParam;
     }
@@ -218,6 +228,7 @@ export class WebniteAssembly extends THREE.Object3D {
       m.matrix.copy(m.matrixWorld);
       m.matrixWorldNeedsUpdate = false;
       m.importance = this.importance;
+      m.staticTransform = this.staticTransform;
       m.color.copy(this.color);
       if (entry.partColor) {
         m.color.multiply(entry.partColor);
