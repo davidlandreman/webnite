@@ -111,6 +111,7 @@ export class WebniteAssembly extends THREE.Object3D {
     readonly localMatrix: THREE.Matrix4;
     readonly keepScore: number;
     readonly partParam?: number;
+    readonly partColor: THREE.Color | null;
   }> = [];
 
   private readonly _tmpLeanMat = new THREE.Matrix4();
@@ -157,11 +158,19 @@ export class WebniteAssembly extends THREE.Object3D {
       const jitter = hashPlacement(this.pruningSeed, i);
       const keepScore = basePrio * 0.65 + jitter * 0.35;
 
+      let partColor: THREE.Color | null = null;
+      if (pl.color !== undefined) {
+        partColor = Array.isArray(pl.color)
+          ? new THREE.Color().setRGB(pl.color[0], pl.color[1], pl.color[2])
+          : new THREE.Color(pl.color as THREE.ColorRepresentation);
+      }
+
       this._partEntries.push({
         mesh: pm,
         localMatrix,
         keepScore,
         partParam: pl.partParam,
+        partColor,
       });
       this._childMeshes.push(pm);
     }
@@ -210,6 +219,9 @@ export class WebniteAssembly extends THREE.Object3D {
       m.matrixWorldNeedsUpdate = false;
       m.importance = this.importance;
       m.color.copy(this.color);
+      if (entry.partColor) {
+        m.color.multiply(entry.partColor);
+      }
       m.customParam =
         entry.partParam !== undefined
           ? this.customParam + entry.partParam * 0.001

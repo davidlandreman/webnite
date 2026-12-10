@@ -570,7 +570,11 @@ export class WebniteSystem {
     if (!this.freezeCulling || !this._hasFrozenPose) {
       camera.getWorldPosition(this._frozenCamPos);
       this._projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-      this._frustum.setFromProjectionMatrix(this._projScreenMatrix);
+      this._frustum.setFromProjectionMatrix(
+        this._projScreenMatrix,
+        camera.coordinateSystem,
+        Boolean((renderer as any).reversedDepth)
+      );
       for (let i = 0; i < 6; i++) {
         const pl = this._frustum.planes[i];
         this._frozenFrustumPlanes[i].set(pl.normal.x, pl.normal.y, pl.normal.z, pl.constant);
@@ -775,7 +779,8 @@ export class WebniteSystem {
       this._globalState,
       geometry,
       instanceBuffer,
-      capacity
+      capacity,
+      { doubleSided: Boolean(materialOptions.doubleSided) }
     );
 
     const effectiveMaterialOptions: WebniteMaterialOptions = prevInstanceBuffer

@@ -215,4 +215,28 @@ describe('Webnite Foliage Simplification & Hierarchical Assemblies', () => {
     system.removeAssembly(sparseTree);
     system.dispose();
   });
+
+  it('multiplies optional per-placement color tint with assembly color during syncChildren', async () => {
+    const partDag = await buildClusterDAG(buildLeafCloudMesh(30, 0.5), { simplifyMode: 'foliage' });
+    const partGeo = new WebniteGeometry(partDag);
+    const idMat = new Float32Array(new THREE.Matrix4().elements);
+
+    const bp = new WebniteAssemblyBlueprint({
+      id: 'tinted_parts',
+      parts: [{ batchKey: 'part:tinted', geometry: partGeo, materialOptions: { useInstanceColor: true } }],
+      placements: [
+        { partIndex: 0, matrix: idMat, color: [0.5, 0.25, 1.0] },
+        { partIndex: 0, matrix: idMat },
+      ],
+    });
+
+    const asm = new WebniteAssembly(bp, { color: new THREE.Color().setRGB(0.8, 0.8, 0.5) });
+    expect(asm._childMeshes).toHaveLength(2);
+    expect(asm._childMeshes[0].color.r).toBeCloseTo(0.4, 5);
+    expect(asm._childMeshes[0].color.g).toBeCloseTo(0.2, 5);
+    expect(asm._childMeshes[0].color.b).toBeCloseTo(0.5, 5);
+    expect(asm._childMeshes[1].color.r).toBeCloseTo(0.8, 5);
+    expect(asm._childMeshes[1].color.g).toBeCloseTo(0.8, 5);
+    expect(asm._childMeshes[1].color.b).toBeCloseTo(0.5, 5);
+  });
 });

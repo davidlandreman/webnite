@@ -184,6 +184,11 @@ const errorToBinTSL = Fn(([errPx]: [any]) => {
   return outBin;
 });
 
+export interface AssetBatchComputeOptions {
+  /** Skip GPU normal-cone backface cluster culling when the batch renders double-sided geometry. */
+  readonly doubleSided?: boolean;
+}
+
 /**
  * Create per-batch GPU compute kernels for a WebniteGeometry + packed instance pool.
  *  - Pass 0b: 1 storage buffer
@@ -194,8 +199,10 @@ export function createAssetBatchComputeKernels(
   globalState: WebniteGlobalComputeState,
   geometry: WebniteGeometry,
   instanceBuffer: StorageBufferAttribute,
-  maxInstances: number
+  maxInstances: number,
+  options: AssetBatchComputeOptions = {}
 ): AssetBatchComputeKernels {
+  const skipBackfaceCull = options.doubleSided === true;
   const clusterCount = geometry.clusterCount;
   const maxWorkItems = Math.max(1, maxInstances * clusterCount);
   const maxVisibleClusters = Math.min(maxWorkItems, 262_144);
@@ -279,26 +286,28 @@ export function createAssetBatchComputeKernels(
       });
     });
 
-    // 2. Conservative normal-cone backface cluster culling
-    If(survived.equal(uint(1)).and(globalState.uEnableBackfaceCull.equal(uint(1))), () => {
-      const cone = clusterPoolNode.element(cBase.add(uint(3))); // [3] cone
-      const cutoff = float(cone.w);
-      If(cutoff.lessThan(float(1.5)), () => {
-        const toCenter = wCenter.sub(globalState.uCameraPos);
-        const dist = length(toCenter);
-        If(dist.greaterThan(wRadius), () => {
-          const wAxis = transformNormalDir(mBase, cone.xyz);
-          const dir = toCenter.div(dist);
-          const threshold = cutoff.add(wRadius.div(dist));
-          If(dot(dir, wAxis).greaterThan(threshold), () => {
-            survived.assign(uint(0));
-            if (recordStats) {
-              atomicAdd(statsAtomic.element(3), uint(1));
-            }
+    // 2. Conservative normal-cone backface cluster culling (skipped for double-sided batches)
+    if (!skipBackfaceCull) {
+      If(survived.equal(uint(1)).and(globalState.uEnableBackfaceCull.equal(uint(1))), () => {
+        const cone = clusterPoolNode.element(cBase.add(uint(3))); // [3] cone
+        const cutoff = float(cone.w);
+        If(cutoff.lessThan(float(1.5)), () => {
+          const toCenter = wCenter.sub(globalState.uCameraPos);
+          const dist = length(toCenter);
+          If(dist.greaterThan(wRadius), () => {
+            const wAxis = transformNormalDir(mBase, cone.xyz);
+            const dir = toCenter.div(dist);
+            const threshold = cutoff.add(wRadius.div(dist));
+            If(dot(dir, wAxis).greaterThan(threshold), () => {
+              survived.assign(uint(0));
+              if (recordStats) {
+                atomicAdd(statsAtomic.element(3), uint(1));
+              }
+            });
           });
         });
       });
-    });
+    }
 
     return survived;
   };

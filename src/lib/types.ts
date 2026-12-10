@@ -179,6 +179,12 @@ export interface AssemblyPartPlacement {
    * Optional per-part scalar hint (e.g. normalized height [0..1] for hierarchical wind sway).
    */
   readonly partParam?: number;
+  /**
+   * Optional per-placement tint color multiplied with `WebniteAssembly.color` when
+   * `useInstanceColor` is enabled on the part's material. Accepts a hex number, CSS string,
+   * or linear `[r, g, b]` tuple.
+   */
+  readonly color?: number | string | readonly [number, number, number];
 }
 
 /** Serializable descriptor for a hierarchical Webnite Assembly (e.g. a structural tree variant). */
