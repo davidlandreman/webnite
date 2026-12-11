@@ -16,7 +16,7 @@ import {
   WebniteGlobalComputeState,
 } from './WebniteComputePipeline.js';
 import type { WebniteAssembly, WebniteAssemblyBlueprint } from './WebniteAssembly.js';
-import { CLUSTER_VEC4_STRIDE } from './WebniteGeometry.js';
+import { CLUSTER_VEC4_STRIDE, VERTEX_VEC4_STRIDE } from './WebniteGeometry.js';
 import type { WebniteGeometry } from './WebniteGeometry.js';
 import {
   INSTANCE_VEC4_STRIDE,
@@ -26,9 +26,94 @@ import {
 import type { WebniteMaterialHandle, WebniteMaterialOptions } from './WebniteMaterial.js';
 import type { WebniteMesh } from './WebniteMesh.js';
 
+const _sigColor = new THREE.Color();
+const _customizerIds = new WeakMap<Function, number>();
+let _nextCustomizerId = 1;
+
+function getCustomizerId(fn: Function | undefined): number {
+  if (!fn) return 0;
+  let id = _customizerIds.get(fn);
+  if (id === undefined) {
+    id = _nextCustomizerId++;
+    _customizerIds.set(fn, id);
+  }
+  return id;
+}
+
+function formatNormalScaleSig(ns: WebniteMaterialOptions['normalScale']): string {
+  if (ns === undefined) return '1.000,1.000';
+  if (typeof ns === 'number') return `${ns.toFixed(3)},${ns.toFixed(3)}`;
+  if (Array.isArray(ns)) return `${ns[0].toFixed(3)},${ns[1].toFixed(3)}`;
+  return `${ns.x.toFixed(3)},${ns.y.toFixed(3)}`;
+}
+
+/**
+ * Computes a deterministic material consolidation signature so multiple distinct Webnite
+ * geometries sharing identical PBR textures, parameters, and TSL customizers automatically
+ * merge into a single shared GPU indirect `DrawGroup` (1 draw call!).
+ */
+function computeMaterialGroupSignature(options: WebniteMaterialOptions): string {
+  const colorHex = options.color !== undefined ? _sigColor.set(options.color).getHexString() : 'ffffff';
+  const emissiveHex =
+    options.emissive !== undefined ? _sigColor.set(options.emissive).getHexString() : 'none';
+  const defaultRough = options.map || options.armMap || options.roughnessMap ? 1.0 : 0.75;
+  const rough = (options.roughness ?? defaultRough).toFixed(3);
+  const metal = (options.metalness ?? 0.0).toFixed(3);
+  const envI = (options.envMapIntensity ?? 1.0).toFixed(3);
+  const emI = (options.emissiveIntensity ?? 1.0).toFixed(3);
+  const usePhys =
+    options.physical === true ||
+    options.clearcoat !== undefined ||
+    options.clearcoatRoughness !== undefined ||
+    options.ior !== undefined ||
+    options.reflectivity !== undefined;
+  const customPart =
+    options.materialGroupKey !== undefined
+      ? `k:${options.materialGroupKey}`
+      : options.customizeMaterial
+        ? `f:${getCustomizerId(options.customizeMaterial)}`
+        : '0';
+
+  return [
+    options.map?.uuid ?? '',
+    options.normalMap?.uuid ?? '',
+    formatNormalScaleSig(options.normalScale),
+    options.armMap?.uuid ?? '',
+    options.roughnessMap?.uuid ?? '',
+    options.aoMap?.uuid ?? '',
+    colorHex,
+    options.useInstanceColor ? '1' : '0',
+    rough,
+    metal,
+    envI,
+    options.doubleSided ? '1' : '0',
+    usePhys ? '1' : '0',
+    options.clearcoat !== undefined ? options.clearcoat.toFixed(3) : '',
+    options.clearcoatRoughness !== undefined ? options.clearcoatRoughness.toFixed(3) : '',
+    options.ior !== undefined ? options.ior.toFixed(3) : '',
+    options.reflectivity !== undefined ? options.reflectivity.toFixed(3) : '',
+    emissiveHex,
+    emI,
+    options.castShadow ? '1' : '0',
+    options.receiveShadow ? '1' : '0',
+    customPart,
+  ].join('|');
+}
+
+interface DrawGroup {
+  signature: string;
+  drawSlot: number;
+  isMega: boolean;
+  materialHandle: WebniteMaterialHandle;
+  proxyGeometry: THREE.BufferGeometry;
+  proxyMesh: THREE.Mesh;
+  batches: Set<AssetBatch>;
+}
+
 interface AssetBatch {
   key: string;
-  batchSlot: number;
+  drawGroup: DrawGroup;
+  drawMetaStart: number;
   geometry: WebniteGeometry;
   clusterVec4Start: number;
   materialOptions: WebniteMaterialOptions;
@@ -37,8 +122,7 @@ interface AssetBatch {
   capacity: number;
   instStart: number;
   preRegistered: boolean;
-  materialHandle: WebniteMaterialHandle;
-  proxyGeometry: THREE.BufferGeometry;
+  /** Convenience reference to the owning `DrawGroup`'s indirect proxy mesh. */
   proxyMesh: THREE.Mesh;
   albedoTint: THREE.Color;
   emissiveColor: THREE.Color;
@@ -123,6 +207,15 @@ export interface WebniteSystemOptions {
    * motion vectors for moving Webnite instances (default false; uses 6/8 vertex storage slots).
    */
   enableVelocity?: boolean;
+  /**
+   * Optional custom capacities for the unified mega-geometry pools (vertices, cluster indices,
+   * cluster draw metadata) that allow distinct geometries with matching materials to share 1 draw call.
+   */
+  megaGeometryCapacity?: {
+    readonly maxVertices?: number;
+    readonly maxIndices?: number;
+    readonly maxClusters?: number;
+  };
 }
 
 /**
@@ -150,17 +243,24 @@ export class WebniteSystem {
 
   private readonly _globalState: WebniteGlobalComputeState;
   private readonly _batches = new Map<string, AssetBatch>();
+  private readonly _drawGroups = new Map<string, DrawGroup>();
   private readonly _meshToBatchKey = new Map<WebniteMesh, string>();
   private readonly _assemblies = new Set<WebniteAssembly>();
   private readonly _prevWorldMatrices = new WeakMap<WebniteMesh, Float32Array>();
   private readonly _geometryClusterOffsets = new Map<WebniteGeometry, number>();
+  private readonly _geometryMegaDrawMetaOffsets = new Map<WebniteGeometry, number | null>();
   private _clusterVec4Cursor = 0;
-  private _nextBatchSlot = 0;
-  private readonly _freeBatchSlots: number[] = [];
+  private _megaVertexCursor = 0;
+  private _megaIndexCursor = 0;
+  private _megaDrawClusterCursor = 0;
+  private _warnedMegaGeoOverflow = false;
+  private _nextDrawSlot = 0;
+  private readonly _freeDrawSlots: number[] = [];
   private _instanceLayoutDirty = true;
   private _megaMetaDirty = true;
   private _cachedActiveBatchCount = 0;
   private _cachedTotalWorkItems = 0;
+  private readonly _activeDrawGroupsScratch = new Set<DrawGroup>();
 
   private readonly _initialBatchCapacity: number;
   private readonly _enableVelocity: boolean;
@@ -212,7 +312,10 @@ export class WebniteSystem {
     this._initialBatchCapacity = Math.max(1, options.initialBatchCapacity ?? 16);
     this._enableVelocity = Boolean(options.enableVelocity);
 
-    this._globalState = new WebniteGlobalComputeState(this._enableVelocity);
+    this._globalState = new WebniteGlobalComputeState(
+      this._enableVelocity,
+      options.megaGeometryCapacity
+    );
     this._stats = {
       virtualizedTriangles: 0,
       totalInstanceClusters: 0,
@@ -322,8 +425,19 @@ export class WebniteSystem {
    * batch's render/shadow pipelines asynchronously during startup.
    */
   public setPrewarmVisible(visible: boolean): void {
-    for (const batch of this._batches.values()) {
-      batch.proxyMesh.visible = visible ? true : this._enabled && batch.instances.length > 0;
+    for (const group of this._drawGroups.values()) {
+      if (visible) {
+        group.proxyMesh.visible = true;
+      } else {
+        let hasInst = false;
+        for (const b of group.batches) {
+          if (b.instances.length > 0) {
+            hasInst = true;
+            break;
+          }
+        }
+        group.proxyMesh.visible = this._enabled && hasInst;
+      }
     }
   }
 
@@ -358,7 +472,7 @@ export class WebniteSystem {
       });
     }
 
-    const totalRender = this._batches.size;
+    const totalRender = this._drawGroups.size;
     onProgress?.({ stage: 'render', completed: 0, total: totalRender });
     if (!options?.skipSceneCompile) {
       this.setPrewarmVisible(true);
@@ -601,7 +715,7 @@ export class WebniteSystem {
       batch.prevSyncedFrames = 0;
       if (batch.instances.length === 0) {
         if (batch.preRegistered) {
-          batch.proxyMesh.visible = false;
+          this._syncDrawGroupVisibility(batch.drawGroup);
         } else {
           this._destroyBatch(batch);
           this._batches.delete(key);
@@ -621,13 +735,18 @@ export class WebniteSystem {
   /** Switch visualization / debug shading mode across all Webnite meshes instantaneously. */
   public setVisualizationMode(mode: VisualizationMode): void {
     this._vizMode = mode;
-    for (const batch of this._batches.values()) {
-      batch.materialHandle.setVisualizationMode(mode);
+    for (const group of this._drawGroups.values()) {
+      group.materialHandle.setVisualizationMode(mode);
     }
   }
 
   public getVisualizationMode(): VisualizationMode {
     return this._vizMode;
+  }
+
+  /** Total unique consolidated material DrawGroups currently registered. */
+  public getDrawGroupCount(): number {
+    return this._drawGroups.size;
   }
 
   /**
@@ -640,8 +759,8 @@ export class WebniteSystem {
     this._revision++;
     this._staticProxyRevision++;
     this._hasDynamicProxyCache = null;
-    for (const batch of this._batches.values()) {
-      batch.proxyMesh.visible = enabled && batch.instances.length > 0;
+    for (const group of this._drawGroups.values()) {
+      this._syncDrawGroupVisibility(group);
     }
     if (!enabled) {
       this._stats.renderedClusters = 0;
@@ -874,12 +993,12 @@ export class WebniteSystem {
 
     let totalVirtualizedTris = 0;
     let totalInstanceClusters = 0;
-    let activeDrawCalls = 0;
+    const activeDrawGroups = this._activeDrawGroupsScratch;
+    activeDrawGroups.clear();
 
     for (const batch of this._batches.values()) {
       const count = batch.instances.length;
       if (count === 0) {
-        batch.proxyMesh.visible = false;
         continue;
       }
 
@@ -978,15 +1097,18 @@ export class WebniteSystem {
       }
 
       if (batch.cachedVisibleCount === 0) {
-        batch.proxyMesh.visible = false;
         continue;
       }
 
       totalVirtualizedTris += batch.cachedVirtualizedTris;
       totalInstanceClusters += batch.cachedInstanceClusters;
-      batch.proxyMesh.visible = true;
-      activeDrawCalls++;
+      activeDrawGroups.add(batch.drawGroup);
     }
+
+    for (const group of this._drawGroups.values()) {
+      group.proxyMesh.visible = activeDrawGroups.has(group);
+    }
+    const activeDrawCalls = activeDrawGroups.size;
 
     if (maxDirtyInst > minDirtyInst) {
       this._globalState.globalInstanceBuffer.addUpdateRange(
@@ -1025,10 +1147,10 @@ export class WebniteSystem {
 
     // 6. Encode Hi-Z pyramid + ONLY 4 global compute dispatches across ALL batches!
     this._globalState.uActiveBatchCount.value = this._cachedActiveBatchCount;
-    this._globalState.uMaxBatchSlot.value = this._nextBatchSlot;
+    this._globalState.uMaxBatchSlot.value = this._nextDrawSlot;
     this._globalState.uTotalWorkItems.value = this._cachedTotalWorkItems;
 
-    this._globalState.resetAllCompute.count = Math.max(256, this._nextBatchSlot);
+    this._globalState.resetAllCompute.count = Math.max(256, this._nextDrawSlot);
     this._globalState.histogramAllCompute.count = this._cachedTotalWorkItems;
     this._globalState.selectAllCompute.count = this._cachedTotalWorkItems;
 
@@ -1087,11 +1209,13 @@ export class WebniteSystem {
       this._destroyBatch(batch);
     }
     this._batches.clear();
+    this._drawGroups.clear();
     this._meshToBatchKey.clear();
     this._assemblies.clear();
     this._geometryClusterOffsets.clear();
-    this._freeBatchSlots.length = 0;
-    this._nextBatchSlot = 0;
+    this._geometryMegaDrawMetaOffsets.clear();
+    this._freeDrawSlots.length = 0;
+    this._nextDrawSlot = 0;
   }
 
   private _scheduleStatsReadback(renderer: WebGPURenderer): void {
@@ -1136,6 +1260,94 @@ export class WebniteSystem {
     return startVec4;
   }
 
+  /**
+   * Deduplicated upload of a `WebniteGeometry`'s vertices, vertex-shifted cluster indices,
+   * and index-shifted cluster draw metadata into the unified mega-geometry pools.
+   * Returns `drawMetaStart` (cluster offset) on success, or `null` to fall back cleanly
+   * to a standalone per-batch DrawGroup if the mega-geometry pool is full.
+   */
+  private _uploadGeometryMega(geometry: WebniteGeometry): number | null {
+    if (this._geometryMegaDrawMetaOffsets.has(geometry)) {
+      return this._geometryMegaDrawMetaOffsets.get(geometry)!;
+    }
+
+    const vCount = geometry.vertexCount;
+    const iCount = geometry.clusterIndicesBuffer.count;
+    const cCount = geometry.clusterCount;
+
+    if (
+      this._megaVertexCursor + vCount > this._globalState.maxMegaVertices ||
+      this._megaIndexCursor + iCount > this._globalState.maxMegaClusterIndices ||
+      this._megaDrawClusterCursor + cCount > this._globalState.maxMegaDrawClusters
+    ) {
+      if (!this._warnedMegaGeoOverflow) {
+        this._warnedMegaGeoOverflow = true;
+        console.warn(
+          `[Webnite] Mega-geometry pool capacity reached (verts=${this._megaVertexCursor + vCount}/${this._globalState.maxMegaVertices}, indices=${this._megaIndexCursor + iCount}/${this._globalState.maxMegaClusterIndices}, clusters=${this._megaDrawClusterCursor + cCount}/${this._globalState.maxMegaDrawClusters}); falling back to standalone draw group for extra assets.`
+        );
+      }
+      this._geometryMegaDrawMetaOffsets.set(geometry, null);
+      return null;
+    }
+
+    const vertStart = this._megaVertexCursor;
+    const idxStart = this._megaIndexCursor;
+    const drawMetaStart = this._megaDrawClusterCursor;
+
+    this._megaVertexCursor += vCount;
+    this._megaIndexCursor += iCount;
+    this._megaDrawClusterCursor += cCount;
+
+    // 1. Copy interleaved vertex vec4s verbatim
+    const srcVerts = geometry.vertexBuffer.array as Float32Array;
+    const dstVerts = this._globalState.globalVertexDataArray;
+    const vFloatOff = vertStart * VERTEX_VEC4_STRIDE * 4;
+    dstVerts.set(srcVerts, vFloatOff);
+    this._globalState.globalVertexBuffer.addUpdateRange(vFloatOff, srcVerts.length);
+    this._globalState.globalVertexBuffer.needsUpdate = true;
+
+    // 2. Copy cluster indices pre-shifted by `+ vertStart` (zero vertex shader overhead!)
+    const srcIdx = geometry.clusterIndicesBuffer.array as Uint32Array;
+    const dstIdx = this._globalState.globalClusterIndicesDataArray;
+    for (let i = 0; i < iCount; i++) {
+      dstIdx[idxStart + i] = srcIdx[i] + vertStart;
+    }
+    this._globalState.globalClusterIndicesBuffer.addUpdateRange(idxStart, iCount);
+    this._globalState.globalClusterIndicesBuffer.needsUpdate = true;
+
+    // 3. Copy cluster draw metadata with `indexOffset` pre-shifted by `+ idxStart`
+    const srcMeta = geometry.clusterDrawMetaBuffer.array as Uint32Array;
+    const dstMeta = this._globalState.globalDrawMetaDataArray;
+    const mOff = drawMetaStart * 4;
+    for (let c = 0; c < cCount; c++) {
+      const s = c * 4;
+      const d = mOff + s;
+      dstMeta[d + 0] = srcMeta[s + 0] + idxStart;
+      dstMeta[d + 1] = srcMeta[s + 1];
+      dstMeta[d + 2] = srcMeta[s + 2];
+      dstMeta[d + 3] = srcMeta[s + 3];
+    }
+    this._globalState.globalDrawMetaBuffer.addUpdateRange(mOff, cCount * 4);
+    this._globalState.globalDrawMetaBuffer.needsUpdate = true;
+
+    this._geometryMegaDrawMetaOffsets.set(geometry, drawMetaStart);
+    return drawMetaStart;
+  }
+
+  private _syncDrawGroupVisibility(group: DrawGroup): void {
+    if (!this._enabled) {
+      group.proxyMesh.visible = false;
+      return;
+    }
+    for (const b of group.batches) {
+      if (b.instances.length > 0 && (b.dirty || b.cachedVisibleCount > 0)) {
+        group.proxyMesh.visible = true;
+        return;
+      }
+    }
+    group.proxyMesh.visible = false;
+  }
+
   private _repackInstanceLayout(): void {
     // Pack static batches tightly at exact `instances.length` (zero wasted capacity padding!)
     // and pack active dynamic batches contiguously at the tail so per-frame dirty range
@@ -1166,21 +1378,36 @@ export class WebniteSystem {
 
   private _rebuildBatchMetaTable(): void {
     const active: AssetBatch[] = [];
+    const groupWorkTotals = new Map<DrawGroup, number>();
     let totalWork = 0;
+
     for (const batch of this._batches.values()) {
       if (batch.instances.length === 0 || batch.cachedVisibleCount === 0) continue;
       if (active.length >= MAX_MEGA_BATCHES) break;
+      const w = batch.instances.length * batch.geometry.clusterCount;
       active.push(batch);
-      totalWork += batch.instances.length * batch.geometry.clusterCount;
+      totalWork += w;
+      groupWorkTotals.set(batch.drawGroup, (groupWorkTotals.get(batch.drawGroup) ?? 0) + w);
     }
 
+    // Allocate one contiguous [visStart .. visStart + visCap) slice per active DrawGroup so
+    // all batches sharing a material atomically compact into the SAME indirect draw buffer slice!
     const visScale =
       totalWork > MAX_MEGA_VISIBLE_CLUSTERS ? MAX_MEGA_VISIBLE_CLUSTERS / totalWork : 1.0;
+    const groupVisSlice = new Map<DrawGroup, { visStart: number; visCap: number }>();
+    let visCursor = 0;
+    for (const [group, gWork] of groupWorkTotals) {
+      const remainingVis = Math.max(1, MAX_MEGA_VISIBLE_CLUSTERS - visCursor);
+      const visCap = Math.min(remainingVis, Math.max(1, Math.floor(gWork * visScale)));
+      const visStart = visCursor;
+      visCursor = Math.min(MAX_MEGA_VISIBLE_CLUSTERS, visCursor + visCap);
+      group.materialHandle.uVisOffset.value = visStart;
+      groupVisSlice.set(group, { visStart, visCap });
+    }
 
     const meta = this._globalState.batchMetaDataArray;
-    const strideU32 = BATCH_META_UVEC4_STRIDE * 4; // 8 uints per active batch
+    const strideU32 = BATCH_META_UVEC4_STRIDE * 4; // 12 uints (3 uvec4s) per active batch
     let workCursor = 0;
-    let visCursor = 0;
 
     for (let i = 0; i < active.length; i++) {
       const b = active[i];
@@ -1189,22 +1416,20 @@ export class WebniteSystem {
       const workEnd = workStart + workItems;
       workCursor = workEnd;
 
-      const remainingVis = Math.max(1, MAX_MEGA_VISIBLE_CLUSTERS - visCursor);
-      const visCap = Math.min(remainingVis, Math.max(1, Math.floor(workItems * visScale)));
-      const visStart = visCursor;
-      visCursor = Math.min(MAX_MEGA_VISIBLE_CLUSTERS, visCursor + visCap);
-
-      b.materialHandle.uVisOffset.value = visStart;
-
+      const slice = groupVisSlice.get(b.drawGroup)!;
       const off = i * strideU32;
       meta[off + 0] = workStart;
       meta[off + 1] = workEnd;
       meta[off + 2] = b.clusterVec4Start;
       meta[off + 3] = b.geometry.clusterCount;
       meta[off + 4] = b.instStart;
-      meta[off + 5] = visStart;
-      meta[off + 6] = visCap;
+      meta[off + 5] = slice.visStart;
+      meta[off + 6] = slice.visCap;
       meta[off + 7] = b.packedFlags;
+      meta[off + 8] = b.drawMetaStart;
+      meta[off + 9] = 0;
+      meta[off + 10] = 0;
+      meta[off + 11] = 0;
     }
 
     this._cachedActiveBatchCount = active.length;
@@ -1217,24 +1442,26 @@ export class WebniteSystem {
     }
   }
 
-  private _createBatch(
+  private _acquireDrawGroup(
     key: string,
     geometry: WebniteGeometry,
     materialOptions: WebniteMaterialOptions,
-    instances: WebniteMesh[],
-    capacity: number,
-    preRegistered: boolean
-  ): AssetBatch {
-    const batchSlot =
-      this._freeBatchSlots.length > 0 ? this._freeBatchSlots.pop()! : this._nextBatchSlot++;
-    if (batchSlot >= MAX_MEGA_BATCHES) {
-      throw new Error(`Webnite mega batch limit exceeded (${MAX_MEGA_BATCHES})`);
+    isMega: boolean
+  ): DrawGroup {
+    const signature = isMega
+      ? computeMaterialGroupSignature(materialOptions)
+      : `standalone:${key}:${this._nextDrawSlot}`;
+
+    if (isMega) {
+      const existing = this._drawGroups.get(signature);
+      if (existing) return existing;
     }
 
-    const clusterVec4Start = this._uploadGeometryClusters(geometry);
-    const skipBackfaceBit = materialOptions.doubleSided ? 1 << 16 : 0;
-    const castShadowBit = materialOptions.castShadow ? 1 << 17 : 0;
-    const packedFlags = (batchSlot & 0xffff) | skipBackfaceBit | castShadowBit;
+    const drawSlot =
+      this._freeDrawSlots.length > 0 ? this._freeDrawSlots.pop()! : this._nextDrawSlot++;
+    if (drawSlot >= MAX_MEGA_BATCHES) {
+      throw new Error(`Webnite mega draw-group limit exceeded (${MAX_MEGA_BATCHES})`);
+    }
 
     const effectiveMaterialOptions: WebniteMaterialOptions = this._globalState
       .globalPrevInstanceBuffer
@@ -1244,8 +1471,9 @@ export class WebniteSystem {
         }
       : materialOptions;
 
+    const geoSource = isMega ? this._globalState.megaGeometrySource : geometry;
     const materialHandle = createWebniteMaterial(
-      geometry,
+      geoSource,
       this._globalState.globalVisibleClustersBuffer,
       this._globalState.globalInstanceBuffer,
       MAX_MEGA_VISIBLE_CLUSTERS,
@@ -1257,11 +1485,11 @@ export class WebniteSystem {
     // Single proxy BufferGeometry driven by byte-offset indirect draw into globalIndirectBuffer!
     const proxyGeometry = new THREE.BufferGeometry();
     proxyGeometry.setDrawRange(0, MAX_CLUSTER_TRIANGLES * 3);
-    proxyGeometry.setIndirect(this._globalState.globalIndirectBuffer, batchSlot * 16);
+    proxyGeometry.setIndirect(this._globalState.globalIndirectBuffer, drawSlot * 16);
 
     const proxyMesh = new THREE.Mesh(proxyGeometry, materialHandle.material);
     proxyMesh.name = `WebniteBatch[${key}]`;
-    proxyMesh.visible = this._enabled && instances.length > 0;
+    proxyMesh.visible = false;
     proxyMesh.castShadow = Boolean(materialOptions.castShadow);
     proxyMesh.receiveShadow = Boolean(materialOptions.receiveShadow);
     proxyMesh.frustumCulled = false;
@@ -1271,9 +1499,41 @@ export class WebniteSystem {
 
     this.scene.add(proxyMesh);
 
-    return {
+    const group: DrawGroup = {
+      signature,
+      drawSlot,
+      isMega,
+      materialHandle,
+      proxyGeometry,
+      proxyMesh,
+      batches: new Set(),
+    };
+    this._drawGroups.set(signature, group);
+    return group;
+  }
+
+  private _createBatch(
+    key: string,
+    geometry: WebniteGeometry,
+    materialOptions: WebniteMaterialOptions,
+    instances: WebniteMesh[],
+    capacity: number,
+    preRegistered: boolean
+  ): AssetBatch {
+    const clusterVec4Start = this._uploadGeometryClusters(geometry);
+    const megaDrawMetaStart = this._uploadGeometryMega(geometry);
+    const isMega = megaDrawMetaStart !== null;
+    const drawMetaStart = isMega ? megaDrawMetaStart : 0;
+
+    const drawGroup = this._acquireDrawGroup(key, geometry, materialOptions, isMega);
+    const skipBackfaceBit = materialOptions.doubleSided ? 1 << 16 : 0;
+    const castShadowBit = materialOptions.castShadow ? 1 << 17 : 0;
+    const packedFlags = (drawGroup.drawSlot & 0xffff) | skipBackfaceBit | castShadowBit;
+
+    const batch: AssetBatch = {
       key,
-      batchSlot,
+      drawGroup,
+      drawMetaStart,
       geometry,
       clusterVec4Start,
       materialOptions,
@@ -1282,9 +1542,7 @@ export class WebniteSystem {
       capacity,
       instStart: 0,
       preRegistered,
-      materialHandle,
-      proxyGeometry,
-      proxyMesh,
+      proxyMesh: drawGroup.proxyMesh,
       albedoTint: new THREE.Color(materialOptions.color ?? 0xffffff),
       emissiveColor: new THREE.Color(materialOptions.emissive ?? 0x000000),
       dirty: true,
@@ -1294,12 +1552,26 @@ export class WebniteSystem {
       cachedVirtualizedTris: 0,
       cachedInstanceClusters: 0,
     };
+
+    drawGroup.batches.add(batch);
+    if (this._enabled && instances.length > 0) {
+      drawGroup.proxyMesh.visible = true;
+    }
+
+    return batch;
   }
 
   private _destroyBatch(batch: AssetBatch): void {
-    this.scene.remove(batch.proxyMesh);
-    batch.proxyGeometry.dispose();
-    batch.materialHandle.material.dispose();
-    this._freeBatchSlots.push(batch.batchSlot);
+    const group = batch.drawGroup;
+    group.batches.delete(batch);
+    if (group.batches.size === 0) {
+      this.scene.remove(group.proxyMesh);
+      group.proxyGeometry.dispose();
+      group.materialHandle.material.dispose();
+      this._drawGroups.delete(group.signature);
+      this._freeDrawSlots.push(group.drawSlot);
+    } else {
+      this._syncDrawGroupVisibility(group);
+    }
   }
 }

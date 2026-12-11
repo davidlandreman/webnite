@@ -31,7 +31,15 @@ import {
 } from 'three/tsl';
 import type { VisualizationMode } from '../types.js';
 import { VERTEX_VEC4_STRIDE } from './WebniteGeometry.js';
-import type { WebniteGeometry } from './WebniteGeometry.js';
+
+/** Minimal GPU vertex/index/cluster-draw-meta pool interface implemented by both `WebniteGeometry` and the unified mega-geometry pool. */
+export interface WebniteGeometrySource {
+  readonly vertexBuffer: StorageBufferAttribute;
+  readonly vertexCount: number;
+  readonly clusterIndicesBuffer: StorageBufferAttribute;
+  readonly clusterDrawMetaBuffer: StorageBufferAttribute;
+  readonly clusterCount: number;
+}
 
 /**
  * Interleaved vec4 stride per instance in `instanceBuffer`:
@@ -124,6 +132,13 @@ export interface WebniteMaterialOptions {
    */
   prevInstanceBuffer?: StorageBufferAttribute | null;
   /**
+   * Optional explicit material consolidation key used by `WebniteSystem` to group multiple
+   * distinct geometries with matching `customizeMaterial` closures into a single shared
+   * indirect `DrawGroup` (1 GPU draw call). When omitted, `customizeMaterial` function identity
+   * is used automatically alongside all PBR material options & texture UUIDs.
+   */
+  materialGroupKey?: string;
+  /**
    * Optional general-purpose TSL extension hook invoked after Webnite installs its vertex-pulling
    * position/normal/color/PBR nodes, letting callers layer custom TSL nodes (e.g. dynamic emissive,
    * weathering, wetness, or per-instance customParam shading).
@@ -157,7 +172,7 @@ export interface WebniteMaterialHandle {
  * (only 5 storage bindings!).
  */
 export function createWebniteMaterial(
-  geometry: WebniteGeometry,
+  geometry: WebniteGeometrySource,
   visibleClustersBuffer: StorageBufferAttribute,
   instanceBuffer: StorageBufferAttribute,
   maxVisibleClusters: number,

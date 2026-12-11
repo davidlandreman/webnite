@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
-import { buildClusterDAG } from '../src/lib/preprocess/index.js';
+import { buildClusterDAG, buildClusterDAGFromGeometry } from '../src/lib/preprocess/index.js';
 import {
   HIZ_BASE_HEIGHT,
   HIZ_BASE_WIDTH,
@@ -133,6 +133,90 @@ describe('Webnite Hi-Z Occlusion, Small-Feature Culling & Static Batch Fast-Path
     system.markStaticDirty('static-boxes');
     system.update(fakeRenderer, camera);
     expect(system.getStats().virtualizedTriangles).toBe((7 + 15) * wGeo.lod0TriangleCount);
+
+    system.dispose();
+  });
+
+  it('consolidates distinct geometries with matching materials into 1 shared mega-geometry DrawGroup', async () => {
+    const boxDag = await buildClusterDAGFromGeometry(new THREE.BoxGeometry(2, 2, 2, 2, 2, 2));
+    const sphereDag = await buildClusterDAGFromGeometry(new THREE.SphereGeometry(1.5, 12, 10));
+    const boxGeo = new WebniteGeometry(boxDag);
+    const sphereGeo = new WebniteGeometry(sphereDag);
+
+    const scene = new THREE.Scene();
+    const system = new WebniteSystem(scene, {
+      occlusionCulling: false,
+      statsReadbackInterval: 0,
+    });
+
+    const sharedMat = {
+      color: 0xffffff,
+      useInstanceColor: true,
+      roughness: 0.4,
+      metalness: 0.2,
+      castShadow: true,
+      receiveShadow: true,
+    };
+
+    const mBox = new WebniteMesh(boxGeo, sharedMat, 'asset-box');
+    mBox.staticTransform = true;
+    mBox.position.set(0, 1, -10);
+    mBox.updateMatrixWorld(true);
+
+    const mSphere = new WebniteMesh(sphereGeo, { ...sharedMat }, 'asset-sphere');
+    mSphere.staticTransform = true;
+    mSphere.position.set(4, 1, -10);
+    mSphere.updateMatrixWorld(true);
+
+    const mOther = new WebniteMesh(
+      sphereGeo,
+      { ...sharedMat, roughness: 0.85 },
+      'asset-sphere-matte'
+    );
+    mOther.staticTransform = true;
+    mOther.position.set(-4, 1, -10);
+    mOther.updateMatrixWorld(true);
+
+    system.add(mBox).add(mSphere).add(mOther);
+
+    // 3 batches (2 distinct geometries) -> ONLY 2 consolidated DrawGroups in scene!
+    expect(system.getDrawGroupCount()).toBe(2);
+    expect(scene.children.length).toBe(2);
+
+    const camera = new THREE.PerspectiveCamera(45, 16 / 9, 0.5, 500);
+    camera.position.set(0, 5, 15);
+    camera.lookAt(0, 1, -10);
+    camera.updateMatrixWorld();
+
+    const fakeRenderer = {
+      getSize(t: THREE.Vector2) {
+        return t.set(1280, 720);
+      },
+      getPixelRatio() {
+        return 1;
+      },
+      compute() {},
+    } as any;
+
+    system.update(fakeRenderer, camera);
+    expect(system.getStats().drawCalls).toBe(2);
+
+    // Verify mega-geometry indices were shifted by boxGeo.vertexCount for sphereGeo
+    const gs = (system as any)._globalState;
+    const sphereMetaStart = (system as any)._geometryMegaDrawMetaOffsets.get(sphereGeo);
+    expect(sphereMetaStart).toBe(boxGeo.clusterCount);
+    const sphereFirstIdxOffset = gs.globalDrawMetaDataArray[sphereMetaStart * 4 + 0];
+    expect(sphereFirstIdxOffset).toBe(boxGeo.clusterIndicesBuffer.count);
+    expect(gs.globalClusterIndicesDataArray[sphereFirstIdxOffset]).toBeGreaterThanOrEqual(
+      boxGeo.vertexCount
+    );
+
+    // Removing one batch from the shared DrawGroup preserves the DrawGroup for its sibling
+    system.remove(mBox);
+    expect(system.getDrawGroupCount()).toBe(2);
+    system.remove(mSphere);
+    expect(system.getDrawGroupCount()).toBe(1);
+    expect(scene.children.length).toBe(1);
 
     system.dispose();
   });

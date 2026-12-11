@@ -38,7 +38,7 @@ import {
   SOLVER_MAX_ERROR,
   SOLVER_NUM_LOG_STEPS,
 } from './WebniteBudgetController.js';
-import { CLUSTER_VEC4_STRIDE } from './WebniteGeometry.js';
+import { CLUSTER_VEC4_STRIDE, VERTEX_VEC4_STRIDE } from './WebniteGeometry.js';
 import {
   HIZ_BASE_HEIGHT,
   HIZ_BASE_WIDTH,
@@ -49,7 +49,7 @@ import {
   WebniteHiZPyramid,
   getHiZMipOffsetTSL,
 } from './WebniteHiZPyramid.js';
-import { INSTANCE_VEC4_STRIDE } from './WebniteMaterial.js';
+import { INSTANCE_VEC4_STRIDE, type WebniteGeometrySource } from './WebniteMaterial.js';
 
 const TOTAL_HISTOGRAM_UINTS = BUDGET_HISTOGRAM_BINS * 2; // [0..127] addTris, [128..255] subTris
 
@@ -76,8 +76,14 @@ export const MAX_MEGA_CLUSTER_VEC4S = 1_048_576;
 export const MAX_MEGA_INSTANCES = 131_072;
 /** Maximum total compacted visible clusters across all active batches in a single frame. */
 export const MAX_MEGA_VISIBLE_CLUSTERS = 1_048_576;
-/** Stride (in uvec4s) per active batch record in `batchMetaBuffer` (2 uvec4s = 8 uints). */
-export const BATCH_META_UVEC4_STRIDE = 2;
+/** Maximum vertices in the unified mega-geometry vertex pool (2.4M * 48 B = 109.9 MB < 128 MB WebGPU limit). */
+export const MAX_MEGA_VERTICES = 2_400_000;
+/** Maximum triangle corner indices in the unified mega-geometry index pool (15M * 4 B = 57.2 MB). */
+export const MAX_MEGA_CLUSTER_INDICES = 15_000_000;
+/** Maximum cluster draw metadata records in the unified mega-geometry pool (131k * 16 B = 2.0 MB). */
+export const MAX_MEGA_DRAW_CLUSTERS = 131_072;
+/** Stride (in uvec4s) per active batch record in `batchMetaBuffer` (3 uvec4s = 12 uints). */
+export const BATCH_META_UVEC4_STRIDE = 3;
 
 const MEGA_WORKGROUP_SIZE = 64;
 
@@ -130,6 +136,18 @@ export class WebniteGlobalComputeState {
   public readonly batchMetaDataArray: Uint32Array;
   public readonly batchMetaBuffer: StorageBufferAttribute;
 
+  // Unified mega-geometry pools enabling multiple geometries with matching materials to share 1 draw call
+  public readonly maxMegaVertices: number;
+  public readonly maxMegaClusterIndices: number;
+  public readonly maxMegaDrawClusters: number;
+  public readonly globalVertexDataArray: Float32Array;
+  public readonly globalVertexBuffer: StorageBufferAttribute;
+  public readonly globalClusterIndicesDataArray: Uint32Array;
+  public readonly globalClusterIndicesBuffer: StorageBufferAttribute;
+  public readonly globalDrawMetaDataArray: Uint32Array;
+  public readonly globalDrawMetaBuffer: StorageBufferAttribute;
+  public readonly megaGeometrySource: WebniteGeometrySource;
+
   // Dynamic dispatch uniforms
   public readonly uActiveBatchCount = uniform(0, 'uint');
   public readonly uMaxBatchSlot = uniform(0, 'uint');
@@ -178,7 +196,14 @@ export class WebniteGlobalComputeState {
   public readonly solveBudgetCompute: any;
   public readonly selectAllCompute: any;
 
-  constructor(enableVelocity = false) {
+  constructor(
+    enableVelocity = false,
+    megaGeometryCapacity?: {
+      readonly maxVertices?: number;
+      readonly maxIndices?: number;
+      readonly maxClusters?: number;
+    }
+  ) {
     this.histogramBuffer = new StorageBufferAttribute(new Uint32Array(TOTAL_HISTOGRAM_UINTS), 1);
     this.globalStatsBuffer = new StorageBufferAttribute(new Uint32Array(GLOBAL_STATS_UINTS), 1);
     this.budgetResultFloatBuffer = new StorageBufferAttribute(new Float32Array(4), 1);
@@ -210,6 +235,34 @@ export class WebniteGlobalComputeState {
 
     this.batchMetaDataArray = new Uint32Array(MAX_MEGA_BATCHES * BATCH_META_UVEC4_STRIDE * 4);
     this.batchMetaBuffer = new StorageBufferAttribute(this.batchMetaDataArray, 4);
+
+    this.maxMegaVertices = Math.max(1024, megaGeometryCapacity?.maxVertices ?? MAX_MEGA_VERTICES);
+    this.maxMegaClusterIndices = Math.max(
+      3072,
+      megaGeometryCapacity?.maxIndices ?? MAX_MEGA_CLUSTER_INDICES
+    );
+    this.maxMegaDrawClusters = Math.max(
+      64,
+      megaGeometryCapacity?.maxClusters ?? MAX_MEGA_DRAW_CLUSTERS
+    );
+
+    this.globalVertexDataArray = new Float32Array(this.maxMegaVertices * VERTEX_VEC4_STRIDE * 4);
+    this.globalVertexBuffer = new StorageBufferAttribute(this.globalVertexDataArray, 4);
+    this.globalClusterIndicesDataArray = new Uint32Array(this.maxMegaClusterIndices);
+    this.globalClusterIndicesBuffer = new StorageBufferAttribute(
+      this.globalClusterIndicesDataArray,
+      1
+    );
+    this.globalDrawMetaDataArray = new Uint32Array(this.maxMegaDrawClusters * 4);
+    this.globalDrawMetaBuffer = new StorageBufferAttribute(this.globalDrawMetaDataArray, 4);
+
+    this.megaGeometrySource = {
+      vertexBuffer: this.globalVertexBuffer,
+      vertexCount: this.maxMegaVertices,
+      clusterIndicesBuffer: this.globalClusterIndicesBuffer,
+      clusterDrawMetaBuffer: this.globalDrawMetaBuffer,
+      clusterCount: this.maxMegaDrawClusters,
+    };
 
     // Storage views
     const histAtomic = storage(this.histogramBuffer, 'uint', TOTAL_HISTOGRAM_UINTS).toAtomic();
@@ -293,6 +346,7 @@ export class WebniteGlobalComputeState {
       const metaBase = lo.mul(uint(BATCH_META_UVEC4_STRIDE));
       const meta0 = batchMetaRO.element(metaBase);
       const meta1 = batchMetaRO.element(metaBase.add(uint(1)));
+      const meta2 = batchMetaRO.element(metaBase.add(uint(2)));
 
       const workStart = meta0.x;
       const clusterVec4Start = meta0.z; // [0] = batchBounds vec4, [1..] = clusters * 5 vec4s
@@ -302,6 +356,7 @@ export class WebniteGlobalComputeState {
       const visStart = meta1.y;
       const visCap = meta1.z;
       const packedFlags = meta1.w;
+      const drawMetaStart = meta2.x;
 
       const batchSlot = packedFlags.bitAnd(uint(0xffff));
       const skipBackface = packedFlags.shiftRight(uint(16)).bitAnd(uint(1));
@@ -319,6 +374,7 @@ export class WebniteGlobalComputeState {
       return {
         clusterVec4Start,
         localCluster,
+        drawMetaStart,
         globalInst,
         mBase,
         cBase,
@@ -705,6 +761,7 @@ export class WebniteGlobalComputeState {
         const {
           clusterVec4Start,
           localCluster,
+          drawMetaStart,
           globalInst,
           mBase,
           cBase,
@@ -764,7 +821,9 @@ export class WebniteGlobalComputeState {
               const indirectCountIdx = batchSlot.mul(uint(4)).add(uint(1));
               const slot = atomicAdd(indirectAtomic.element(indirectCountIdx), uint(1));
               If(slot.lessThan(visCap), () => {
-                visibleOutNode.element(visStart.add(slot)).assign(uvec2(localCluster, globalInst));
+                visibleOutNode
+                  .element(visStart.add(slot))
+                  .assign(uvec2(drawMetaStart.add(localCluster), globalInst));
                 atomicAdd(statsAtomic.element(0), uint(1));
                 atomicAdd(statsAtomic.element(1), triCount);
               }).Else(() => {
