@@ -158,4 +158,50 @@ describe('Webnite -> WebLumen bridge hooks', () => {
 
     system.dispose();
   });
+
+  it('separates static vs dynamic GI proxy batches and tracks staticProxyRevision cleanly', async () => {
+    const box = new THREE.BoxGeometry(2, 2, 2, 2, 2, 2);
+    const dag = await buildClusterDAGFromGeometry(box);
+    const geo = new WebniteGeometry(dag);
+
+    const scene = new THREE.Scene();
+    const system = new WebniteSystem(scene, { statsReadbackInterval: 0 });
+    const rev0 = system.getStaticProxyRevision();
+
+    // Static building trim with GI enabled
+    const staticMesh = new WebniteMesh(geo, { color: '#cccccc' }, 'arch_static');
+    staticMesh.staticTransform = true;
+    staticMesh.position.set(5, 2, 0);
+    staticMesh.updateMatrixWorld(true);
+
+    // Dynamic car with giProxy: false (must NOT trigger dynamic GI proxy scans!)
+    const dynamicCar = new WebniteMesh(geo, { color: '#ff2222', giProxy: false }, 'car_dyn');
+    dynamicCar.staticTransform = false;
+    dynamicCar.position.set(1, 0.5, 0);
+    dynamicCar.updateMatrixWorld(true);
+
+    system.add(staticMesh).add(dynamicCar);
+    expect(system.getStaticProxyRevision()).toBeGreaterThan(rev0);
+    expect(system.hasDynamicProxyBatches()).toBe(false);
+    expect(system.getCoarseProxyBatches('static')).toHaveLength(1);
+    expect(system.getCoarseProxyBatches('static')[0].allStatic).toBe(true);
+    expect(system.getCoarseProxyBatches('dynamic')).toHaveLength(0);
+
+    // Adding a dynamic GI-participating mesh flips hasDynamicProxyBatches() to true
+    const dynGi = new WebniteMesh(geo, { color: '#22aa44', giProxy: true }, 'moving_crate');
+    dynGi.staticTransform = false;
+    dynGi.position.set(0, 1, 2);
+    dynGi.updateMatrixWorld(true);
+    system.add(dynGi);
+
+    expect(system.hasDynamicProxyBatches()).toBe(true);
+    expect(system.getCoarseProxyBatches('static')).toHaveLength(1);
+    expect(system.getCoarseProxyBatches('dynamic')).toHaveLength(1);
+    expect(system.getCoarseProxyBatches('dynamic')[0].allStatic).toBe(false);
+
+    system.remove(dynGi);
+    expect(system.hasDynamicProxyBatches()).toBe(false);
+
+    system.dispose();
+  });
 });

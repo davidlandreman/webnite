@@ -74,6 +74,8 @@ export interface WebniteCoarseProxyBatch {
   readonly useInstanceColor: boolean;
   readonly castShadow: boolean;
   readonly giProxy: boolean;
+  /** True when every instance in this batch has `staticTransform === true`. */
+  readonly allStatic: boolean;
   readonly instances: readonly WebniteCoarseProxyInstance[];
 }
 
@@ -165,6 +167,8 @@ export class WebniteSystem {
   private _vizMode: VisualizationMode;
   private _enabled = true;
   private _revision = 0;
+  private _staticProxyRevision = 0;
+  private _hasDynamicProxyCache: boolean | null = null;
 
   private readonly _frustum = new THREE.Frustum();
   private readonly _projScreenMatrix = new THREE.Matrix4();
@@ -266,6 +270,10 @@ export class WebniteSystem {
       if (batch) {
         batch.dirty = true;
         batch.prevSyncedFrames = 0;
+        if (batch.materialOptions.giProxy !== false) {
+          this._staticProxyRevision++;
+          this._hasDynamicProxyCache = null;
+        }
       }
       return this;
     }
@@ -273,6 +281,8 @@ export class WebniteSystem {
       batch.dirty = true;
       batch.prevSyncedFrames = 0;
     }
+    this._staticProxyRevision++;
+    this._hasDynamicProxyCache = null;
     return this;
   }
 
@@ -479,6 +489,13 @@ export class WebniteSystem {
     this._megaMetaDirty = true;
     this._meshToBatchKey.set(mesh, key);
     this._revision++;
+    const targetBatch = this._batches.get(key);
+    if (targetBatch && targetBatch.materialOptions.giProxy !== false) {
+      if (mesh.staticTransform) {
+        this._staticProxyRevision++;
+      }
+      this._hasDynamicProxyCache = null;
+    }
     return this;
   }
 
@@ -550,6 +567,18 @@ export class WebniteSystem {
     if (grouped.size > 0) {
       this._megaMetaDirty = true;
       this._revision++;
+      let touchedGiProxy = false;
+      for (const key of grouped.keys()) {
+        const b = this._batches.get(key);
+        if (b && b.materialOptions.giProxy !== false) {
+          touchedGiProxy = true;
+          break;
+        }
+      }
+      if (touchedGiProxy) {
+        this._staticProxyRevision++;
+        this._hasDynamicProxyCache = null;
+      }
     }
 
     return this;
@@ -566,6 +595,7 @@ export class WebniteSystem {
 
     const batch = this._batches.get(key);
     if (batch) {
+      const hadGiProxy = batch.materialOptions.giProxy !== false;
       batch.instances = batch.instances.filter((m) => m !== mesh);
       batch.dirty = true;
       batch.prevSyncedFrames = 0;
@@ -577,6 +607,10 @@ export class WebniteSystem {
           this._batches.delete(key);
           this._instanceLayoutDirty = true;
         }
+      }
+      if (hadGiProxy) {
+        this._staticProxyRevision++;
+        this._hasDynamicProxyCache = null;
       }
       this._megaMetaDirty = true;
     }
@@ -604,6 +638,8 @@ export class WebniteSystem {
     if (this._enabled === enabled) return;
     this._enabled = enabled;
     this._revision++;
+    this._staticProxyRevision++;
+    this._hasDynamicProxyCache = null;
     for (const batch of this._batches.values()) {
       batch.proxyMesh.visible = enabled && batch.instances.length > 0;
     }
@@ -628,6 +664,35 @@ export class WebniteSystem {
     return this._revision;
   }
 
+  /**
+   * Monotonic revision counter incremented only when GI-participating static batches/instances
+   * or enabled state change. Lets external GI engines (e.g. WebLumen) skip redundant 20k-instance
+   * proxy rescans when only non-GI or dynamic batches exist.
+   */
+  public getStaticProxyRevision(): number {
+    return this._staticProxyRevision;
+  }
+
+  /**
+   * Returns `true` only when at least one active GI-participating batch (`giProxy !== false`)
+   * contains dynamic (`staticTransform === false`) instances. Cached O(1) in steady state.
+   */
+  public hasDynamicProxyBatches(): boolean {
+    if (!this._enabled) return false;
+    if (this._hasDynamicProxyCache !== null) return this._hasDynamicProxyCache;
+    let found = false;
+    for (const batch of this._batches.values()) {
+      if (batch.instances.length === 0) continue;
+      if (batch.materialOptions.giProxy === false) continue;
+      if (!batch.allStatic) {
+        found = true;
+        break;
+      }
+    }
+    this._hasDynamicProxyCache = found;
+    return found;
+  }
+
   /** Whether per-instance previous-frame motion vector tracking is enabled. */
   public isVelocityEnabled(): boolean {
     return this._enableVelocity;
@@ -637,13 +702,20 @@ export class WebniteSystem {
    * Export coarse world-space proxy metadata (root-level cluster bounding spheres + active
    * instance transforms & representative material colors) for external GI / occlusion /
    * physics systems such as WebLumen without coupling Webnite to any lighting pipeline.
+   *
+   * Pass `filter = 'static'` or `'dynamic'` to avoid iterating & allocating instances for
+   * batches whose transform category does not need to be re-extracted.
    */
-  public getCoarseProxyBatches(): WebniteCoarseProxyBatch[] {
+  public getCoarseProxyBatches(
+    filter: 'all' | 'static' | 'dynamic' = 'all'
+  ): WebniteCoarseProxyBatch[] {
     if (!this._enabled) return [];
     const out: WebniteCoarseProxyBatch[] = [];
     for (const batch of this._batches.values()) {
       if (batch.instances.length === 0) continue;
       if (batch.materialOptions.giProxy === false) continue;
+      if (filter === 'static' && !batch.allStatic) continue;
+      if (filter === 'dynamic' && batch.allStatic) continue;
       const instances: WebniteCoarseProxyInstance[] = [];
       for (let i = 0; i < batch.instances.length; i++) {
         const inst = batch.instances[i];
@@ -671,6 +743,7 @@ export class WebniteSystem {
         useInstanceColor: batch.materialOptions.useInstanceColor === true,
         castShadow: Boolean(batch.materialOptions.castShadow),
         giProxy: true,
+        allStatic: batch.allStatic,
         instances,
       });
     }
@@ -864,6 +937,10 @@ export class WebniteSystem {
         }
 
         const prevVis = batch.cachedVisibleCount;
+        if (batch.allStatic !== allStatic && batch.materialOptions.giProxy !== false) {
+          this._hasDynamicProxyCache = null;
+          this._staticProxyRevision++;
+        }
         batch.allStatic = allStatic;
         batch.dirty = false;
         batch.prevSyncedFrames = allStatic ? 1 : 0;
