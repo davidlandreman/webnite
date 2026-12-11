@@ -101,6 +101,12 @@ export class WebniteGlobalComputeState {
   public readonly uEnableOcclusionCull = uniform(0, 'uint');
   /** Whole-instance projected screen diameter below which tiny distant objects are culled (0 = disabled). */
   public readonly uMinScreenSizePx = uniform(0.0);
+  /**
+   * World-space radius (meters) around the camera within which shadow-casting batches bypass
+   * main-camera frustum, normal-cone backface, and Hi-Z occlusion culling so nearby off-screen
+   * objects still cast solid, flicker-free shadows into the viewport (0 = disabled).
+   */
+  public readonly uShadowGuardRadius = uniform(0.0);
 
   // Shared compute nodes
   public readonly resetGlobalCompute: any;
@@ -215,6 +221,8 @@ const errorToBinTSL = Fn(([errPx]: [any]) => {
 export interface AssetBatchComputeOptions {
   /** Skip GPU normal-cone backface cluster culling when the batch renders double-sided geometry. */
   readonly doubleSided?: boolean;
+  /** True when this batch casts shadows into the scene shadow map (enables near-camera shadow guard). */
+  readonly castShadow?: boolean;
 }
 
 /**
@@ -231,6 +239,7 @@ export function createAssetBatchComputeKernels(
   options: AssetBatchComputeOptions = {}
 ): AssetBatchComputeKernels {
   const skipBackfaceCull = options.doubleSided === true;
+  const isShadowCaster = options.castShadow === true;
   const clusterCount = geometry.clusterCount;
   const maxWorkItems = Math.max(1, maxInstances * clusterCount);
   const maxVisibleClusters = Math.min(maxWorkItems, 262_144);
@@ -348,8 +357,26 @@ export function createAssetBatchComputeKernels(
     const wCenter = transformPoint(mBase, tightB.xyz);
     const wRadius = float(tightB.w).mul(float(instScale));
 
+    // Near-camera shadow caster guard: keep shadow-casting clusters within `uShadowGuardRadius`
+    // of the camera alive regardless of main-camera frustum, backface cone, or Hi-Z occlusion
+    // so nearby off-screen objects cast solid, flicker-free shadows into the camera view!
+    const inShadowGuard = uint(0).toVar();
+    if (isShadowCaster) {
+      If(survived.equal(uint(1)).and(globalState.uShadowGuardRadius.greaterThan(float(0.0))), () => {
+        const distToCam = max(length(wCenter.sub(globalState.uCameraPos)).sub(wRadius), float(0.0));
+        If(distToCam.lessThan(globalState.uShadowGuardRadius), () => {
+          inShadowGuard.assign(uint(1));
+        });
+      });
+    }
+
     // 1. Frustum sphere test against 6 world-space frustum planes
-    If(survived.equal(uint(1)).and(globalState.uEnableFrustumCull.equal(uint(1))), () => {
+    If(
+      survived
+        .equal(uint(1))
+        .and(inShadowGuard.equal(uint(0)))
+        .and(globalState.uEnableFrustumCull.equal(uint(1))),
+      () => {
       const outside = uint(0).toVar();
       for (let p = 0; p < 6; p++) {
         const plane = globalState.uFrustumPlanes[p];
@@ -368,7 +395,12 @@ export function createAssetBatchComputeKernels(
 
     // 2. Conservative normal-cone backface cluster culling (skipped for double-sided batches)
     if (!skipBackfaceCull) {
-      If(survived.equal(uint(1)).and(globalState.uEnableBackfaceCull.equal(uint(1))), () => {
+      If(
+        survived
+          .equal(uint(1))
+          .and(inShadowGuard.equal(uint(0)))
+          .and(globalState.uEnableBackfaceCull.equal(uint(1))),
+        () => {
         const cone = clusterPoolNode.element(cBase.add(uint(3))); // [3] cone
         const cutoff = float(cone.w);
         If(cutoff.lessThan(float(1.5)), () => {
@@ -392,7 +424,12 @@ export function createAssetBatchComputeKernels(
     // 3. Conservative GPU Hi-Z Depth-Pyramid Occlusion Culling (reprojected into previous frame)
     //    Uses a tight <= 4x4 texel footprint at `mip = max(0, ceil(log2(span)) - 2)` so hidden
     //    objects behind 2-3 story buildings never bleed up into sky texels!
-    If(survived.equal(uint(1)).and(globalState.uEnableOcclusionCull.equal(uint(1))), () => {
+    If(
+      survived
+        .equal(uint(1))
+        .and(inShadowGuard.equal(uint(0)))
+        .and(globalState.uEnableOcclusionCull.equal(uint(1))),
+      () => {
       const toSphere = wCenter.sub(globalState.uPrevCameraPos);
       const distPrev = length(toSphere);
       const safeR = wRadius.mul(float(1.05));

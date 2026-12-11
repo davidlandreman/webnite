@@ -103,6 +103,12 @@ export interface WebniteSystemOptions {
   minScreenSizePx?: number;
   /** Conservative depth bias for Hi-Z occlusion tests in NDC depth units (default 0.0003). */
   hizDepthBias?: number;
+  /**
+   * World-space radius (meters) around the camera within which shadow-casting batches bypass
+   * main-camera frustum, backface, and Hi-Z occlusion culling so nearby off-screen geometry
+   * casts complete, flicker-free shadows into the viewport (default 0 = disabled).
+   */
+  shadowCasterGuardRadius?: number;
   /** Initial visualization mode (default 'pbr'). */
   visualizationMode?: VisualizationMode;
   /** How often (in frames) to schedule non-blocking GPU stats readback (default 8). */
@@ -135,6 +141,8 @@ export class WebniteSystem {
   public minScreenSizePx: number;
   /** Conservative depth bias for Hi-Z occlusion tests in NDC depth units. */
   public hizDepthBias: number;
+  /** World-space radius (meters) around camera preserving off-screen shadow casters (0 = disabled). */
+  public shadowCasterGuardRadius: number;
   /** When true, locks the culling/DAG camera pose so you can fly around and inspect the frozen cut! */
   public freezeCulling = false;
   public statsReadbackInterval: number;
@@ -186,6 +194,7 @@ export class WebniteSystem {
     this.occlusionCulling = options.occlusionCulling ?? true;
     this.minScreenSizePx = Math.max(0, options.minScreenSizePx ?? 0);
     this.hizDepthBias = Math.max(0, options.hizDepthBias ?? 0.0003);
+    this.shadowCasterGuardRadius = Math.max(0, options.shadowCasterGuardRadius ?? 0);
     this._vizMode = options.visualizationMode ?? 'pbr';
     this.statsReadbackInterval = options.statsReadbackInterval ?? 8;
     this._initialBatchCapacity = Math.max(1, options.initialBatchCapacity ?? 16);
@@ -776,6 +785,7 @@ export class WebniteSystem {
     this._globalState.uEnableFrustumCull.value = this.frustumCulling ? 1 : 0;
     this._globalState.uEnableBackfaceCull.value = this.backfaceCulling ? 1 : 0;
     this._globalState.uMinScreenSizePx.value = Math.max(0, this.minScreenSizePx);
+    this._globalState.uShadowGuardRadius.value = Math.max(0, this.shadowCasterGuardRadius);
 
     // 3. Sync instance transforms & importance weights to GPU storage buffers
     //    (batches where every instance has `staticTransform = true` skip CPU iteration & upload when clean!)
@@ -1005,7 +1015,10 @@ export class WebniteSystem {
       geometry,
       instanceBuffer,
       capacity,
-      { doubleSided: Boolean(materialOptions.doubleSided) }
+      {
+        doubleSided: Boolean(materialOptions.doubleSided),
+        castShadow: Boolean(materialOptions.castShadow),
+      }
     );
 
     const effectiveMaterialOptions: WebniteMaterialOptions = prevInstanceBuffer
