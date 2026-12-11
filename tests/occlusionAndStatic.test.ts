@@ -103,25 +103,36 @@ describe('Webnite Hi-Z Occlusion, Small-Feature Culling & Static Batch Fast-Path
     const depthTex = new THREE.DepthTexture(1280, 720);
     system.setOcclusionDepthTexture(depthTex, 1280, 720);
 
-    // Frame 1: no Hi-Z build yet (needs 1 valid previous pose)
+    // Frame 1: unified mega-buffer compute dispatches ONLY 4 global passes regardless of batch count!
     system.update(fakeRenderer, camera);
-    expect(computeCalls[0]).toBe(5); // resetGlobal + resetBatch + hist + solve + select
+    expect(computeCalls[0]).toBe(4); // resetAll + histogramAll + solveBudget + selectAll
 
     // Frame 2: Hi-Z pyramid (10 mip passes) prepended into compute queue!
     system.update(fakeRenderer, camera);
-    expect(computeCalls[1]).toBe(5 + HIZ_MIP_COUNT);
+    expect(computeCalls[1]).toBe(4 + HIZ_MIP_COUNT);
+
+    // Adding 15 more distinct batches MUST STILL dispatch only 4 + HIZ_MIP_COUNT compute passes!
+    for (let b = 0; b < 15; b++) {
+      const m = new WebniteMesh(wGeo, { color: 0xffffff }, `extra-batch-${b}`);
+      m.position.set(b * 2, 0, -15);
+      m.updateMatrixWorld(true);
+      m.staticTransform = true;
+      system.add(m);
+    }
+    system.update(fakeRenderer, camera);
+    expect(computeCalls[2]).toBe(4 + HIZ_MIP_COUNT);
 
     // Verify stats expose occlusion & small-feature counters
     const stats = system.getStats();
     expect(stats.culledOcclusion).toBe(0);
     expect(stats.culledSmallFeature).toBe(0);
-    expect(stats.virtualizedTriangles).toBe(8 * wGeo.lod0TriangleCount);
+    expect(stats.virtualizedTriangles).toBe((8 + 15) * wGeo.lod0TriangleCount);
 
     // Mutate a static mesh and verify markStaticDirty triggers clean re-sync
     staticMeshes[0].visible = false;
     system.markStaticDirty('static-boxes');
     system.update(fakeRenderer, camera);
-    expect(system.getStats().virtualizedTriangles).toBe(7 * wGeo.lod0TriangleCount);
+    expect(system.getStats().virtualizedTriangles).toBe((7 + 15) * wGeo.lod0TriangleCount);
 
     system.dispose();
   });

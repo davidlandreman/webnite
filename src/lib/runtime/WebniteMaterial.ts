@@ -146,6 +146,8 @@ export const VIZ_MODE_TO_INT: Record<VisualizationMode, number> = {
 export interface WebniteMaterialHandle {
   material: MeshStandardNodeMaterial | MeshPhysicalNodeMaterial;
   vizModeUniform: ReturnType<typeof uniform>;
+  /** Start offset (in uvec2 elements) of this batch's slice inside `globalVisibleClustersBuffer`. */
+  uVisOffset: ReturnType<typeof uniform>;
   setVisualizationMode: (mode: VisualizationMode) => void;
 }
 
@@ -191,6 +193,7 @@ export function createWebniteMaterial(
   }
 
   const vizModeUniform = uniform(0);
+  const uVisOffset = uniform(0, 'uint');
 
   // Only 5 read-only storage buffers in the vertex stage (comfortably <= WebGPU's 8 limit!)
   const vertexPoolNode = storage(
@@ -229,7 +232,7 @@ export function createWebniteMaterial(
 
   // Plain JS helper (NOT wrapped in Fn) that builds TSL nodes for current vertex's cluster lookup
   const buildVertexLookup = () => {
-    const vis = visibleClustersNode.element(instanceIndex);
+    const vis = visibleClustersNode.element(uVisOffset.add(instanceIndex));
     const clusterId = vis.x;
     const instIdx = vis.y;
 
@@ -583,6 +586,7 @@ export function createWebniteMaterial(
   return {
     material,
     vizModeUniform,
+    uVisOffset,
     setVisualizationMode(mode: VisualizationMode) {
       vizModeUniform.value = VIZ_MODE_TO_INT[mode];
     },

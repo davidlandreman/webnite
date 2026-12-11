@@ -129,29 +129,32 @@ describe('Webnite -> WebLumen bridge hooks', () => {
     system.add(carA).add(carB);
 
     const renderer = createMockRenderer();
+    const globalState = (system as any)._globalState;
     const internalBatch = (system as any)._batches.get('car');
-    expect(internalBatch.prevInstanceDataArray).toBeInstanceOf(Float32Array);
-    expect(internalBatch.prevInstanceBuffer).toBeTruthy();
+    expect(globalState.globalPrevInstanceDataArray).toBeInstanceOf(Float32Array);
+    expect(globalState.globalPrevInstanceBuffer).toBeTruthy();
 
     const stride = PREV_INSTANCE_VEC4_STRIDE * 4;
+    const prevAt = (localIdx: number) =>
+      globalState.globalPrevInstanceDataArray[(internalBatch.instStart + localIdx) * stride + 12];
 
     // Frame 1: prev matrix must match current matrix (zero first-frame velocity spike)
     system.update(renderer, camera);
-    expect(internalBatch.prevInstanceDataArray[12]).toBeCloseTo(1);
-    expect(internalBatch.prevInstanceDataArray[stride + 12]).toBeCloseTo(10);
+    expect(prevAt(0)).toBeCloseTo(1);
+    expect(prevAt(1)).toBeCloseTo(10);
 
     // Frame 2: move carA to x=5, carB to x=14 -> prev should still be 1 and 10
     carA.position.set(5, 0, 0);
     carB.position.set(14, 0, 0);
     system.update(renderer, camera);
-    expect(internalBatch.prevInstanceDataArray[12]).toBeCloseTo(1);
-    expect(internalBatch.prevInstanceDataArray[stride + 12]).toBeCloseTo(10);
+    expect(prevAt(0)).toBeCloseTo(1);
+    expect(prevAt(1)).toBeCloseTo(10);
 
     // Frame 3: remove carA so carB shifts to slot 0, move carB to x=20 -> prev at slot 0 must be 14!
     system.remove(carA);
     carB.position.set(20, 0, 0);
     system.update(renderer, camera);
-    expect(internalBatch.prevInstanceDataArray[12]).toBeCloseTo(14);
+    expect(prevAt(0)).toBeCloseTo(14);
 
     system.dispose();
   });
